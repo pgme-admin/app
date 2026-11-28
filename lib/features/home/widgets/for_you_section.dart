@@ -10,10 +10,13 @@ import 'package:pgme/core/widgets/tappable.dart';
 import 'package:pgme/features/home/logic/for_you_plan.dart';
 import 'package:pgme/features/home/widgets/home_ui.dart';
 
-/// "For You": only what the student owns (round 7, Aviraj 28 Nov: no
-/// repetition; what is for sale is in the Home Packages section):
-/// * owned and active: the "View Classes" tile, as before;
-/// * "Continue where you left off" only for a video this student can play.
+/// "For You": shown when the student has something to continue or owns a
+/// package (what is for sale is in the Home Packages section):
+/// * "Continue where you left off" only for a video this student can play;
+/// * both "View Classes" tiles, Theory and Practical, as before round 7, so
+///   the classes are one tap from Home (28 Nov review). A type the student
+///   does not own shows the lock instead of play and opens its tab, which
+///   shows the package.
 ///
 /// Layout follows what there is: the Continue card beside the owned tiles
 /// (the original two-column grid); everything grows with large system text
@@ -57,11 +60,13 @@ class _ForYouSectionState extends State<ForYouSection> {
         continuePlayable: widget.lastWatched != null,
       );
 
-  void _openOwned(String slug) {
+  /// A "View Classes" tile: opens that type's tab, as the app always did
+  /// (the tab shows the classes, or the package with its lock if not owned).
+  void _openTile(String slug, bool owned) {
     if (!_guard.allow()) return;
     context.push(slug == 'practical'
-        ? '/practical-series?subscribed=true'
-        : '/revision-series?subscribed=true');
+        ? '/practical-series?subscribed=$owned'
+        : '/revision-series?subscribed=$owned');
   }
 
   void _openContinue(VideoModel video) {
@@ -80,7 +85,10 @@ class _ForYouSectionState extends State<ForYouSection> {
     final gutter = HomeTokens.gutter(context);
 
     final video = plan.showContinue ? widget.lastWatched : null;
-    final owned = plan.owned;
+    // Both "View Classes" tiles whenever For You shows (Continue or anything
+    // owned), as before round 7: one tap from Home to the classes. A type
+    // the student does not own keeps its tile, with the lock instead of play.
+    final owned = plan.hasOwnedContent ? [plan.theory, plan.practical] : const <ForYouSlot>[];
 
     Widget body;
     if (!plan.hasOwnedContent && widget.isLoading) {
@@ -110,7 +118,7 @@ class _ForYouSectionState extends State<ForYouSection> {
                     children: [
                       for (var i = 0; i < owned.length; i++) ...[
                         if (i > 0) SizedBox(height: gap),
-                        Expanded(child: _ownedTile(context, isDark, owned[i].typeSlug, isTablet)),
+                        Expanded(child: _ownedTile(context, isDark, owned[i].typeSlug, isTablet, owned: owned[i].isOwned)),
                       ],
                     ],
                   ),
@@ -128,9 +136,9 @@ class _ForYouSectionState extends State<ForYouSection> {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Expanded(child: _ownedTile(context, isDark, owned[0].typeSlug, isTablet)),
+                Expanded(child: _ownedTile(context, isDark, owned[0].typeSlug, isTablet, owned: owned[0].isOwned)),
                 SizedBox(width: gap),
-                Expanded(child: _ownedTile(context, isDark, owned[1].typeSlug, isTablet)),
+                Expanded(child: _ownedTile(context, isDark, owned[1].typeSlug, isTablet, owned: owned[1].isOwned)),
               ],
             ),
           ),
@@ -138,7 +146,7 @@ class _ForYouSectionState extends State<ForYouSection> {
       } else if (owned.length == 1) {
         rows.add(ConstrainedBox(
           constraints: BoxConstraints(minHeight: ResponsiveHelper.forYouSmallCardHeight(context)),
-          child: _ownedTile(context, isDark, owned[0].typeSlug, isTablet),
+          child: _ownedTile(context, isDark, owned[0].typeSlug, isTablet, owned: owned[0].isOwned),
         ));
       }
 
@@ -311,7 +319,7 @@ class _ForYouSectionState extends State<ForYouSection> {
     );
   }
 
-  Widget _ownedTile(BuildContext context, bool isDark, String slug, bool isTablet) {
+  Widget _ownedTile(BuildContext context, bool isDark, String slug, bool isTablet, {bool owned = true}) {
     final practical = slug == 'practical';
     final imageWidth = practical ? (isTablet ? 180.0 : 123.0) : (isTablet ? 160.0 : 101.0);
     final imageHeight = practical ? (isTablet ? 135.0 : 85.0) : (isTablet ? 130.0 : 78.0);
@@ -322,11 +330,11 @@ class _ForYouSectionState extends State<ForYouSection> {
 
     return Semantics(
       button: true,
-      label: '${practical ? 'Practical' : 'Theory'}, View Classes',
+      label: '${practical ? 'Practical' : 'Theory'}, View Classes${owned ? '' : ', locked'}',
       excludeSemantics: true,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () => _openOwned(slug),
+        onTap: () => _openTile(slug, owned),
         child: Container(
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(radius),
@@ -384,7 +392,7 @@ class _ForYouSectionState extends State<ForYouSection> {
               Positioned(
                 bottom: isTablet ? 20 : 12,
                 right: isTablet ? 20 : 12,
-                child: _roundIcon(isDark, btnSize, Icons.play_arrow),
+                child: _roundIcon(isDark, btnSize, owned ? Icons.play_arrow : Icons.lock),
               ),
             ],
           ),

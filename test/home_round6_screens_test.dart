@@ -261,8 +261,11 @@ void main() {
       await scrollThrough(tester);
       expect(tester.takeException(), isNull);
       expectNoRepetition();
-      // For You: owned only. Packages: Practical only (Theory owned, so no Combo).
-      expect(find.text('View Classes', skipOffstage: false), findsOneWidget);
+      // For You: Continue + both View Classes tiles (Practical, not owned, is
+      // locked). Packages: Practical only (Theory owned, so no Combo).
+      expect(find.text('View Classes', skipOffstage: false), findsNWidgets(2));
+      expect(find.bySemanticsLabel('Practical, View Classes, locked', skipOffstage: false), findsOneWidget);
+      expect(find.bySemanticsLabel('Theory, View Classes', skipOffstage: false), findsOneWidget);
       expect(find.textContaining('Continue where', skipOffstage: false), findsOneWidget);
       expect(find.text('Enroll', skipOffstage: false), findsOneWidget);
       expect(find.text('PRACTICAL PACKAGE', skipOffstage: false), findsOneWidget);
@@ -295,7 +298,8 @@ void main() {
       expectNoRepetition();
       expect(find.text('Workshops', skipOffstage: false), findsNothing);
       expect(find.textContaining('Continue where', skipOffstage: false), findsNothing);
-      expect(find.text('View Classes', skipOffstage: false), findsOneWidget);
+      // Theory owned: both tiles, Practical locked.
+      expect(find.text('View Classes', skipOffstage: false), findsNWidgets(2));
       await finish(tester);
     });
 

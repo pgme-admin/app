@@ -499,7 +499,7 @@ void main() {
     }
 
     for (final scale in [1.3, 2.0]) {
-      testWidgets('For You shows only what is owned, and fits at text scale $scale', (tester) async {
+      testWidgets('For You shows Continue and both View Classes tiles (unowned locked), and fits at text scale $scale', (tester) async {
         final theory = pkg('t1', slug: 'theory');
         final practical = pkg('p1', slug: 'practical');
         final cases = <String, ForYouPlan>{
@@ -516,7 +516,11 @@ void main() {
           // Round 7: nothing for sale inside For You (the Packages section sells).
           expect(find.text('Enroll'), findsNothing, reason: entry.key);
           expect(find.text('Learn more'), findsNothing, reason: entry.key);
-          expect(find.text('View Classes'), findsNWidgets(entry.value.owned.length), reason: entry.key);
+          // 28 Nov review: both tiles whenever For You shows, as before round 7;
+          // a type not owned keeps its tile with the lock (semantics "locked").
+          expect(find.text('View Classes'), findsNWidgets(2), reason: entry.key);
+          final locked = [entry.value.theory, entry.value.practical].where((s) => !s.isOwned).length;
+          expect(find.bySemanticsLabel(RegExp(r'View Classes, locked$')), findsNWidgets(locked), reason: entry.key);
           expect(find.textContaining('Continue where'), entry.value.showContinue ? findsOneWidget : findsNothing);
         }
         // Owns nothing and nothing to continue: no For You at all.
