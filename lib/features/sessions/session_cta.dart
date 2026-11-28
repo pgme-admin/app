@@ -22,7 +22,12 @@ const String kViewDetails = 'View Details';
 /// iOS sells nothing in the app (App Store rule): the session page's own
 /// iOS words for a paid seat and for a package-only session.
 const String kIosPaidSession = 'Get access';
-const String kIosPackageSession = 'View package';
+
+/// A package-only session on iOS, for a student who is not a subscriber.
+/// It read "View package", which made a live session look like a package
+/// (Aviraj, 28 Nov 2026). The button opens the session page, which says who
+/// can join and links the package from there.
+const String kIosPackageSession = kViewDetails;
 
 /// Where this student stands with one session, as far as joining goes.
 enum SessionSeat {

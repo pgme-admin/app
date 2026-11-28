@@ -192,10 +192,33 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
         _fetchedAt = ServerClock.now();
       });
       _tick();
+      await _refreshStandingQuietly(session);
     } catch (e) {
       debugPrint('Quiet session refresh failed: $e');
     } finally {
       _quietRefreshing = false;
+    }
+  }
+
+  /// The student's own standing again, with no spinner: registered or not,
+  /// access or not. An admin may have revoked the registration, or it was
+  /// bought on the web, while this page stayed open (Aviraj, 28 Nov 2026:
+  /// after a revoke the page still said "You're Enrolled" and showed no
+  /// register button). Old answers stay if the server cannot be reached.
+  Future<void> _refreshStandingQuietly(LiveSessionModel session) async {
+    try {
+      final enrollment = await _purchaseService.checkEnrollmentStatus(widget.sessionId);
+      // Free for everyone needs no access question (as _checkAccessStatus)
+      final access = (session.isFree && !session.hasAccessRule)
+          ? null
+          : await _purchaseService.checkSessionAccess(widget.sessionId);
+      if (!mounted) return;
+      setState(() {
+        _enrollmentStatus = enrollment;
+        if (access != null) _accessStatus = access;
+      });
+    } catch (e) {
+      debugPrint('Quiet standing refresh failed: $e');
     }
   }
 

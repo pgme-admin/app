@@ -142,14 +142,20 @@ class HomeSectionHeader extends StatelessWidget {
           if (actionLabel != null && onAction != null) ...[
             const SizedBox(width: 12),
             Flexible(
-              child: Tappable(
-                onTap: onAction,
-                child: Text(
-                  actionLabel!,
-                  textAlign: TextAlign.end,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: HomeTokens.body(context, HomeTokens.accent(isDark), weight: FontWeight.w500),
+              // Flush with the right edge of the cards below. Without the
+              // Align the link started at the middle of the row and ended
+              // short of the edge ("See all packages", 28 Nov 2026).
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: Tappable(
+                  onTap: onAction,
+                  child: Text(
+                    actionLabel!,
+                    textAlign: TextAlign.end,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: HomeTokens.body(context, HomeTokens.accent(isDark), weight: FontWeight.w500),
+                  ),
                 ),
               ),
             ),

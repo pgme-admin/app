@@ -188,6 +188,10 @@ class _EbookListScreenState extends State<EbookListScreen>
     }
   }
 
+  int _columns(bool isTablet) => isTablet ? 3 : 2;
+
+  int _rowCount(bool isTablet) => (_ebooks.length + _columns(isTablet) - 1) ~/ _columns(isTablet);
+
   String _formatPrice(int price) {
     if (Platform.isIOS) return '';
     return formatInr(price);
@@ -837,7 +841,7 @@ class _EbookListScreenState extends State<EbookListScreen>
                         ? SkeletonGrid(
                             crossAxisCount: isTablet ? 3 : 2,
                             spacing: isTablet ? 16 : 12,
-                            childAspectRatio: isTablet ? 0.58 : 0.52,
+                            childAspectRatio: isTablet ? 0.70 : 0.68,
                             padding: EdgeInsets.symmetric(horizontal: hPadding),
                           )
                         : _error != null
@@ -849,7 +853,12 @@ class _EbookListScreenState extends State<EbookListScreen>
                                       await _loadEbooks();
                                       await _loadPurchasedEbooks();
                                     },
-                                    child: GridView.builder(
+                                    // Rows of cards sized to what they hold
+                                    // (Aviraj, 28 Nov 2026: one fixed card
+                                    // height left big empty gaps). The cards
+                                    // of a row take the tallest one's height,
+                                    // so their buttons still line up.
+                                    child: ListView.builder(
                                       controller: _scrollController,
                                       physics: const AlwaysScrollableScrollPhysics(parent: ClampingScrollPhysics()),
                                       // Clear the floating bottom nav (and mini
@@ -860,21 +869,9 @@ class _EbookListScreenState extends State<EbookListScreen>
                                         right: hPadding,
                                         bottom: AppScaffold.bottomContentInset(context),
                                       ),
-                                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                                        crossAxisCount: isTablet ? 3 : 2,
-                                        crossAxisSpacing: isTablet ? 16 : 12,
-                                        mainAxisSpacing: isTablet ? 16 : 12,
-                                        // Taller only when a card has the
-                                        // sample button.
-                                        childAspectRatio: _ebooks.any((b) =>
-                                                b.hasSample &&
-                                                !_purchasedBookIds.contains(b.bookId))
-                                            ? (isTablet ? 0.52 : 0.44)
-                                            : (isTablet ? 0.58 : 0.52),
-                                      ),
-                                      itemCount: _ebooks.length + (_isLoadingMore ? 1 : 0),
-                                      itemBuilder: (context, index) {
-                                        if (index == _ebooks.length) {
+                                      itemCount: _rowCount(isTablet) + (_isLoadingMore ? 1 : 0),
+                                      itemBuilder: (context, row) {
+                                        if (row == _rowCount(isTablet)) {
                                           return Center(
                                             child: Padding(
                                               padding: const EdgeInsets.all(16),
@@ -882,13 +879,33 @@ class _EbookListScreenState extends State<EbookListScreen>
                                             ),
                                           );
                                         }
-                                        return _buildEbookCard(
-                                          _ebooks[index],
-                                          isDark: isDark,
-                                          isTablet: isTablet,
-                                          textColor: textColor,
-                                          secondaryTextColor: secondaryTextColor,
-                                          iconColor: iconColor,
+                                        final columns = _columns(isTablet);
+                                        final gap = isTablet ? 16.0 : 12.0;
+                                        final start = row * columns;
+                                        return Padding(
+                                          padding: EdgeInsets.only(bottom: gap),
+                                          child: IntrinsicHeight(
+                                            child: Row(
+                                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                                              children: [
+                                                for (var i = 0; i < columns; i++) ...[
+                                                  if (i > 0) SizedBox(width: gap),
+                                                  Expanded(
+                                                    child: start + i < _ebooks.length
+                                                        ? _buildEbookCard(
+                                                            _ebooks[start + i],
+                                                            isDark: isDark,
+                                                            isTablet: isTablet,
+                                                            textColor: textColor,
+                                                            secondaryTextColor: secondaryTextColor,
+                                                            iconColor: iconColor,
+                                                          )
+                                                        : const SizedBox.shrink(),
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
+                                          ),
                                         );
                                       },
                                     ),
@@ -1106,44 +1123,26 @@ class _EbookListScreenState extends State<EbookListScreen>
                       ),
                     ],
 
-                    const Spacer(),
-
-                    // Format badge + pages
-                    Row(
-                      children: [
-                        Container(
-                          padding: EdgeInsets.symmetric(horizontal: isTablet ? 6 : 5, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: iconColor.withValues(alpha: 0.1),
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: Text(
-                            (book.ebookFileFormat ?? 'PDF').toUpperCase(),
-                            style: TextStyle(
-                              fontFamily: 'Poppins',
-                              fontSize: isTablet ? 10 : 9,
-                              fontWeight: FontWeight.w600,
-                              color: iconColor,
-                            ),
-                          ),
+                    // Pages, when known. The file format (PDF, EPUB) is
+                    // not shown to students (Aviraj, 28 Nov 2026).
+                    if (book.pages != null) ...[
+                      SizedBox(height: isTablet ? 4 : 3),
+                      Text(
+                        '${book.pages} pages',
+                        style: TextStyle(
+                          fontFamily: 'Poppins',
+                          fontSize: metaSize,
+                          color: secondaryTextColor,
                         ),
-                        SizedBox(width: isTablet ? 8 : 6),
-                        if (book.pages != null)
-                          Flexible(
-                            child: Text(
-                              '${book.pages} pages',
-                              style: TextStyle(
-                                fontFamily: 'Poppins',
-                                fontSize: metaSize,
-                                color: secondaryTextColor,
-                              ),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                      ],
-                    ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
 
-                    SizedBox(height: isTablet ? 8 : 6),
+                    // Takes up only the difference to the tallest card in
+                    // the row, so the buttons of a row line up.
+                    const Spacer(),
+                    SizedBox(height: isTablet ? 12 : 10),
 
                     // Price + Buy/Read button
                     if (isPurchased)
@@ -1402,27 +1401,13 @@ class _EbookListScreenState extends State<EbookListScreen>
 
                       SizedBox(height: isTablet ? 12 : 8),
 
-                      // Meta row: format, pages, publisher
+                      // Meta row: pages, publisher, subject (no file
+                      // format: Aviraj, 28 Nov 2026)
                       Wrap(
                         spacing: isTablet ? 12 : 8,
                         runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          Container(
-                            padding: EdgeInsets.symmetric(horizontal: isTablet ? 8 : 6, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: iconColor.withValues(alpha: 0.1),
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            child: Text(
-                              (book.ebookFileFormat ?? 'PDF').toUpperCase(),
-                              style: TextStyle(
-                                fontFamily: 'Poppins',
-                                fontSize: metaSize,
-                                fontWeight: FontWeight.w600,
-                                color: iconColor,
-                              ),
-                            ),
-                          ),
                           if (book.pages != null)
                             Text(
                               '${book.pages} pages',

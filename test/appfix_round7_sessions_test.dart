@@ -228,7 +228,8 @@ void main() {
       expect(cta(liveJson, SessionSeat.pay).route, '/session/s1?join=1');
       expect(cta(liveJson, SessionSeat.needsPackage).label, kClickToRegister);
       expect(cta(liveJson, SessionSeat.pay, ios: true).label, 'Get access');
-      expect(cta(liveJson, SessionSeat.needsPackage, ios: true).label, 'View package');
+      // iOS: a live session never reads like a package (28 Nov 2026)
+      expect(cta(liveJson, SessionSeat.needsPackage, ios: true).label, 'View Details');
       // 9 minutes before: joining is open too.
       final soon = sessionJson(start: now.add(const Duration(minutes: 9)));
       expect(cta(soon, SessionSeat.free).label, kClickToJoin);
@@ -425,6 +426,23 @@ void main() {
       expect(server.enrolls, 1);
       expect(server.joins, 0);
       expect(find.text('Successfully enrolled!'), findsOneWidget);
+      await close(tester);
+    });
+
+    // Aviraj, 28 Nov 2026: he revoked his own registration in the CMS and the
+    // open page kept saying "You're Enrolled", with no register button.
+    testWidgets('revoked while the page stayed open: back in the app, the register button shows again', (tester) async {
+      await open(tester, _Server(laterJson, enrolled: true), '/session/s1');
+      expect(find.text("You're Enrolled"), findsOneWidget);
+      // An admin revokes it; the student comes back to the app two minutes later
+      server.enrolled = false;
+      ServerClock.record(DateTime.now().add(const Duration(minutes: 2)));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await settle(tester);
+      expect(find.text("You're Enrolled"), findsNothing);
+      expect(find.text(Platform.isIOS ? 'ACCESS FOR FREE' : 'ENROLL FOR FREE'), findsOneWidget);
+      expect(server.enrolls, 0, reason: 'nothing registers on its own');
       await close(tester);
     });
 

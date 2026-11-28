@@ -73,6 +73,8 @@ class AppRouter {
     if (location.startsWith('/available-notes')) return 1;
     if (location.startsWith('/your-notes') ||
         location.startsWith('/notes')) return 3;
+    // The eBook Store opens from the Notes tab (it showed Home lit up)
+    if (location.startsWith('/ebook-store')) return 3;
 
     // Series sessions are always practical
     if (location.startsWith('/series-sessions')) return 2;

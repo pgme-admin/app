@@ -280,7 +280,8 @@ void main() {
       expect(liveNowCtaLabel(paid.entry.session, isIOS: true), 'Get access');
       final subsOnly = item(const {'access_mode': 'subscribers_only', 'included_for_you': false});
       expect(liveNowCtaLabel(subsOnly.entry.session, isIOS: false), 'Click here to register');
-      expect(liveNowCtaLabel(subsOnly.entry.session, isIOS: true), 'View package');
+      // iOS: a live session never reads like a package (28 Nov 2026)
+      expect(liveNowCtaLabel(subsOnly.entry.session, isIOS: true), 'View Details');
       final included = item(const {'access_mode': 'subscribers_only', 'included_for_you': true, 'is_free': false, 'price': 499});
       expect(liveNowCtaLabel(included.entry.session, isIOS: true), 'Click here to join');
       expect(liveNowRoute(free.entry), '/session/a?join=1');
