@@ -9,7 +9,7 @@ import 'package:pgme/core/utils/epub_file.dart';
 String epubLoadErrorMessage(Object error, {bool sample = false}) {
   if (sample) return 'This sample could not be opened.';
   if (error is FormatException) {
-    return 'This file is not a valid EPUB. Please contact support.';
+    return 'This e-book file could not be read. Please contact support.';
   }
   if (isNoConnectionError(error) || isLegacyEbookNetworkError(error)) {
     return 'You are offline. Connect to the internet and tap Retry. '
@@ -17,7 +17,7 @@ String epubLoadErrorMessage(Object error, {bool sample = false}) {
   }
   final refused = _refusal(error);
   if (refused != null) return refused;
-  return 'Could not download this EPUB. Please try again.';
+  return 'Could not download this e-book. Please try again.';
 }
 
 /// The server's own words when it refused the book (not bought, access

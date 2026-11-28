@@ -339,8 +339,8 @@ class _DocumentPickerSheetState extends State<DocumentPickerSheet> {
   }
 
   Widget _buildDocumentTile(SelectableDocument doc) {
+    // No file format (PDF, EPUB) for students (Aviraj, 28 Nov 2026)
     final subtitle = [
-      doc.formatLabel,
       doc.pageCountText,
       doc.formattedFileSize,
     ].where((s) => s.isNotEmpty).join('  •  ');

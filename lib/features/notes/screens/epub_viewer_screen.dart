@@ -784,7 +784,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         setState(() {
           _error = _isSample
               ? 'This sample could not be opened. Tap Retry to download it again.'
-              : 'This EPUB could not be opened. Tap Retry to download it again.';
+              : 'This e-book could not be opened. Tap Retry to download it again.';
           _localPath = null;
         });
     });

@@ -197,7 +197,7 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
       final userId = item.fileFormat.toLowerCase() == 'epub'
           ? await StorageService().getUserId() : null;
       if (item.fileFormat.toLowerCase() == 'epub' && userId == null) {
-        throw StateError('Sign in to download this EPUB');
+        throw StateError('Sign in to download this e-book');
       }
 
       if (_isEbookItem(item)) {
@@ -230,7 +230,7 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
       if (item.fileFormat.toLowerCase() == 'epub' &&
           !await isEpubArchive(File(downloadedPath))) {
         await _downloadService.deleteDownload(fileName);
-        throw const FormatException('Downloaded file is not a valid EPUB');
+        throw const FormatException('The downloaded e-book could not be read');
       }
 
       if (mounted) {
@@ -1089,8 +1089,10 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
                       borderRadius: BorderRadius.circular(isTablet ? 6 : 5),
                     ),
                     child: Center(
+                      // What it is, not its file format: no PDF / EPUB for
+                      // students (Aviraj, 28 Nov 2026)
                       child: Text(
-                        item.fileExtension,
+                        _isEbookItem(item) ? 'eBook' : 'Notes',
                         style: TextStyle(
                           fontFamily: 'Poppins',
                           fontWeight: FontWeight.w500,

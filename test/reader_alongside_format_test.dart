@@ -260,11 +260,11 @@ void main() {
 
     test('a broken file and anything else', () {
       expect(epubLoadErrorMessage(const FormatException('Not an EPUB archive')),
-          'This file is not a valid EPUB. Please contact support.');
+          'This e-book file could not be read. Please contact support.');
       expect(epubLoadErrorMessage(StateError('No EPUB file URL')),
-          'Could not download this EPUB. Please try again.');
+          'Could not download this e-book. Please try again.');
       expect(epubLoadErrorMessage(refused(500, 'boom')),
-          'Could not download this EPUB. Please try again.');
+          'Could not download this e-book. Please try again.');
       expect(epubLoadErrorMessage(Exception('x'), sample: true),
           'This sample could not be opened.');
     });
