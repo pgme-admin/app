@@ -3,10 +3,13 @@ import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/models/subject_model.dart';
+import 'package:pgme/core/services/onboarding_service.dart' show ProfileIncompleteException;
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
 import 'package:pgme/features/home/providers/dashboard_provider.dart';
 import 'package:pgme/features/onboarding/providers/onboarding_provider.dart';
+import 'package:pgme/core/widgets/skeletons.dart';
+import 'package:pgme/core/widgets/tappable.dart';
 
 class SubjectSelectionScreen extends StatefulWidget {
   const SubjectSelectionScreen({super.key});
@@ -87,6 +90,16 @@ class _SubjectSelectionScreenState extends State<SubjectSelectionScreen> {
           }
         }
       }
+    } on ProfileIncompleteException {
+      // Profile details are still missing (the app was closed after OTP,
+      // before the profile form): finish them first instead of a dead end.
+      // The subject is already saved; the form leads back here.
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(
+          content: Text('Please complete your profile first.'),
+        ));
+        context.go('/data-collection');
+      }
     } catch (e) {
       if (mounted) {
         showAppDialog(context, message: e.toString().replaceAll('Exception: ', ''));
@@ -100,8 +113,6 @@ class _SubjectSelectionScreenState extends State<SubjectSelectionScreen> {
 
     // Responsive sizes
     final backBtnSize = isTablet ? 56.0 : 48.0;
-    final backIconSize = isTablet ? 24.0 : 20.0;
-    final backBtnRadius = isTablet ? 14.0 : 12.0;
     final logoWidth = isTablet ? 280.0 : 200.0;
     final logoHeight = isTablet ? 74.0 : 53.0;
     final titleSize = isTablet ? 36.0 : 28.0;
@@ -130,29 +141,16 @@ class _SubjectSelectionScreenState extends State<SubjectSelectionScreen> {
               padding: EdgeInsets.all(headerPadding),
               child: Row(
                 children: [
-                  GestureDetector(
-                    onTap: () {
-                      if (context.canPop()) {
-                        context.pop();
-                      }
-                    },
-                    child: Container(
-                      width: backBtnSize,
-                      height: backBtnSize,
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(backBtnRadius),
-                        border: Border.all(color: AppColors.divider, width: 1),
-                      ),
-                      child: Center(
-                        child: Icon(
-                          Icons.arrow_back_ios_new,
-                          size: backIconSize,
-                          color: AppColors.textPrimary,
-                        ),
-                      ),
-                    ),
-                  ),
+                  // Opened from Home or Profile ("Browse All Subjects",
+                  // change subject): back returns there. In first
+                  // onboarding nothing is under this screen, so there is no
+                  // back button (it could only do nothing); its space stays,
+                  // so nothing below moves. Black: this screen is always
+                  // white.
+                  if (ModalRoute.canPopOf(context) ?? false)
+                    AppBackButton(color: AppColors.textPrimary, height: backBtnSize)
+                  else
+                    SizedBox(height: backBtnSize),
                 ],
               ),
             ),
@@ -205,16 +203,29 @@ class _SubjectSelectionScreenState extends State<SubjectSelectionScreen> {
               child: Consumer<OnboardingProvider>(
                 builder: (context, provider, _) {
                   if (provider.isLoadingSubjects) {
-                    return const Center(
-                      child: CircularProgressIndicator(
-                        valueColor: AlwaysStoppedAnimation<Color>(AppColors.primaryBlue),
+                    // Tiles in the grid's shape while subjects load. This
+                    // page is always white, so the placeholder stays light.
+                    return Center(
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(maxWidth: maxContentWidth),
+                        child: SkeletonGrid(
+                          crossAxisCount: gridCrossCount,
+                          childAspectRatio: gridAspectRatio,
+                          spacing: gridSpacing,
+                          padding: EdgeInsets.symmetric(horizontal: gridHPadding, vertical: 16),
+                          brightness: Brightness.light,
+                        ),
                       ),
                     );
                   }
 
                   if (provider.subjects.isEmpty) {
+                    // Scrolls when large text leaves too little room.
                     return Center(
-                      child: Column(
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.symmetric(horizontal: 24),
+                        child: Column(
+                        mainAxisSize: MainAxisSize.min,
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
                           Icon(
@@ -251,6 +262,7 @@ class _SubjectSelectionScreenState extends State<SubjectSelectionScreen> {
                             child: const Text('Retry'),
                           ),
                         ],
+                      ),
                       ),
                     );
                   }

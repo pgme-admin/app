@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:dio/dio.dart';
@@ -10,7 +9,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_epub_viewer/flutter_epub_viewer.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart'
     show ScreenshotConfiguration, CompressFormat;
-import 'package:go_router/go_router.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:pgme/core/providers/theme_provider.dart';
@@ -22,8 +20,11 @@ import 'package:pgme/core/services/storage_service.dart';
 import 'package:pgme/core/constants/api_constants.dart';
 import 'package:pgme/core/utils/epub_file.dart';
 import 'package:pgme/core/utils/epub_annotation.dart';
+import 'package:pgme/core/utils/epub_page_gesture.dart';
 import 'package:pgme/core/utils/epub_reader_bridge.dart';
 import 'package:pgme/core/utils/epub_search.dart';
+import 'package:pgme/core/utils/reader_load_error.dart';
+import 'package:pgme/core/utils/reader_sample.dart';
 import 'package:pgme/core/utils/epub_reader_theme.dart';
 import 'package:pgme/core/widgets/epub_line_guide.dart';
 import 'package:pgme/core/widgets/epub_appearance_sheet.dart';
@@ -31,12 +32,20 @@ import 'package:pgme/core/widgets/epub_navigation_sheet.dart';
 import 'package:pgme/core/widgets/epub_annotation_menu.dart';
 import 'package:pgme/core/widgets/epub_image_focus.dart';
 import 'package:pgme/core/widgets/epub_markup_focus.dart';
+import 'package:pgme/core/widgets/epub_note_editor.dart';
+import 'package:pgme/core/widgets/epub_notes_panel.dart';
 import 'package:pgme/core/widgets/epub_page_curl.dart';
+import 'package:pgme/core/widgets/epub_search_bar.dart';
+import 'package:pgme/core/widgets/epub_page_indicator.dart';
+import 'package:pgme/core/widgets/sample_widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:pgme/core/services/highlight_service.dart';
+import 'package:pgme/core/services/epub_annotation_store.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
+import 'package:pgme/features/notes/logic/epub_tap_action.dart';
+import 'package:pgme/features/notes/widgets/epub_page_arrow.dart';
 
 class EpubViewerScreen extends StatefulWidget {
   final String? documentId;
@@ -44,12 +53,39 @@ class EpubViewerScreen extends StatefulWidget {
   final String? source;
   final String title;
 
+  /// A file already on the device (a sample): opened as it is.
+  final String? filePath;
+
+  /// Set when the book is a free sample: nothing is saved for it.
+  final ReaderSample? sample;
+
+  /// True when the reader is the pane beside a video ("Read Notes
+  /// Alongside") instead of a screen of its own. The book, highlights,
+  /// underlines, notes, bookmarks, search, text size and theme work as in
+  /// the full-screen reader and are saved the same way (same document id and
+  /// [source], same annotation store). What differs: a compact toolbar whose
+  /// leading button closes the pane ([onClose]); the controls never hide
+  /// (the close button lives there); the video screen owns orientation, so
+  /// the portrait lock and two-page spreads only apply full screen.
+  final bool embedded;
+
+  /// Called by the toolbar's close button when [embedded] is true.
+  final VoidCallback? onClose;
+
+  /// Called once, when the first page is on screen.
+  final VoidCallback? onReady;
+
   const EpubViewerScreen({
     super.key,
     this.documentId,
     this.epubUrl,
     this.source,
     this.title = 'Reader',
+    this.filePath,
+    this.sample,
+    this.embedded = false,
+    this.onClose,
+    this.onReady,
   });
 
   @override
@@ -66,9 +102,8 @@ class _ReaderMenu {
 }
 
 class _EpubViewerScreenState extends State<EpubViewerScreen>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   final EpubController _epubController = EpubController();
-  final HighlightService _highlightService = HighlightService();
   final BookmarkService _bookmarkService = BookmarkService();
 
   String? _localPath;
@@ -76,6 +111,10 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   CancelToken? _downloadCancelToken;
   bool _isLoading = true;
   bool _isEpubReady = false;
+  // Page-turn buttons (both platforms) fade after a few idle seconds so they
+  // do not sit over the text; they stay tappable and come back when tapped.
+  bool _pageButtonsDim = false;
+  Timer? _pageButtonsTimer;
   bool _chaptersReady = false;
   bool _pageDisplayed = false;
   double _downloadProgress = 0;
@@ -114,12 +153,15 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   final GlobalKey _bookKey = GlobalKey();
   _ReaderMenu? _menu;
   // Touches on the book, seen by Flutter (a Listener over the web view).
+  // Taps (images, tables, highlights, controls) and swipes are recognised
+  // here on Android and iOS (classifyEpubTouch), then looked up in the page.
   // The book page's own touch events do not reliably arrive from inside its
-  // frame on iOS, so taps (images, tables, highlights, controls) and iOS
-  // swipes are recognised here, then looked up in the page.
+  // frame on iOS, and on Android its swipe detector dropped swipes (see
+  // READER_DOWNLOADS_ROUND6_REPORT.md), so the page does not turn on its own.
   int? _pointer;
   Offset? _pointerDown;
   DateTime? _pointerDownAt;
+  DateTime? _pointerFirstMoveAt;
   bool _pointerMoved = false;
   bool _pointerMulti = false;
   bool _touchDownHadSelection = false;
@@ -156,17 +198,24 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   Completer<String?>? _turnRelocated;
   bool _atStart = false;
   bool _atEnd = false;
-  // Web view stills: verified once per book; after repeated failures (e.g.
-  // a device that returns blank stills) pages turn without animation.
+  // Web view stills: verified once per book. A device that returns blank
+  // stills turns pages without animation for good. Two slow or failed stills
+  // in a row (a busy phone, e.g. while page numbers are being counted) turn
+  // the animation off for the next few turns only, then it is tried again,
+  // so a slow moment never leaves Slide, Curl and Fast fade looking alike.
   bool _snapshotsVerified = false;
   int _blankSnapshots = 0;
   int _snapshotFailures = 0;
+  int _turnsWithoutStill = 0;
+  static const _turnsBeforeStillRetry = 8;
   bool get _snapshotsUnavailable =>
-      _blankSnapshots >= 2 || _snapshotFailures >= 2;
+      _blankSnapshots >= 2 ||
+      (_snapshotFailures >= 2 && _turnsWithoutStill < _turnsBeforeStillRetry);
 
   // Current selection
   String? _selectedCfi;
   String? _selectedText;
+  Timer? _staleSelectionTimer;
 
   // Current location
   String _currentChapter = '';
@@ -187,16 +236,27 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   // them ready.
   EpubPageInfo? _pageInfo;
 
-  // Highlights and underlines, keyed by EpubAnnotation.key, in the order
-  // they were made.
-  final Map<String, EpubAnnotation> _annotations = {};
-  // Standalone notes (not attached to text), keyed by server id:
-  // {'note': text, 'cfi': location or null (older notes)}.
-  final Map<String, Map<String, dynamic>> _standaloneNotes = {};
+  // Highlights, underlines and page notes, and their way to the server.
+  // Memory only until the account is known (see _attachStore).
+  EpubAnnotationStore _store =
+      EpubAnnotationStore(documentId: null, userId: '');
+  bool _storeAttached = false;
+  // The marks drawn on the page, by annotation key (see _syncMarks).
+  final Map<String, ({String cfi, String type, String look})> _drawn = {};
+  bool _helpersReady = false;
 
-  // Undo (bottom bar + Notes panel), most recent last: annotation keys or
-  // standalone note ids, as in the PDF reader.
+  // Where the listed annotations are, for the notes panel: worked out from
+  // their locations each time (the page number saved with them is not used).
+  Map<String, EpubPlace> _places = const {};
+  final ValueNotifier<int> _placesChanged = ValueNotifier(0);
+  bool _notesOpen = false;
+  int _locateSerial = 0;
+
+  // Undo (bottom bar + Notes panel), most recent last: annotation keys, as
+  // in the PDF reader.
   final List<String> _undoStack = [];
+
+  bool get _isSample => widget.sample != null;
 
   Color get _readerAccent => readingThemeIsDark(_readingTheme,
           Provider.of<ThemeProvider>(context, listen: false).isDarkMode)
@@ -204,6 +264,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       : AppColors.primaryBlue;
 
   bool _dataLoaded = false;
+  bool _readyReported = false;
 
   @override
   void initState() {
@@ -221,20 +282,34 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         }
       }
     });
+    WidgetsBinding.instance.addObserver(this);
     _loadAppearance();
     _loadEpub();
     PageCurl.load().then((program) => _curlProgram = program);
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Back in the app, perhaps online again: save what is not saved.
+    if (state == AppLifecycleState.resumed) unawaited(_store.retry());
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _store.removeListener(_onStoreChanged);
+    if (_storeAttached) _store.release();
+    _placesChanged.dispose();
+    _pageButtonsTimer?.cancel();
+    _staleSelectionTimer?.cancel();
     _readerTimeout?.cancel();
     _selectionCheckTimer?.cancel();
     _guideHintTimer?.cancel();
     _marksTimer?.cancel();
     _guide.dispose();
     _downloadCancelToken?.cancel();
-    if (_portraitLock) {
+    // Beside a video the video screen owns the orientation.
+    if (_portraitLock && !widget.embedded) {
       unawaited(
           SystemChrome.setPreferredOrientations(_defaultReaderOrientations()));
     }
@@ -273,7 +348,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
           .clamp(0.0, 0.7)
           .toDouble();
     });
-    if (_portraitLock) {
+    if (_portraitLock && !widget.embedded) {
       unawaited(SystemChrome.setPreferredOrientations(const [
         DeviceOrientation.portraitUp,
         DeviceOrientation.portraitDown
@@ -290,8 +365,10 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
 
   /// Two facing pages, as in Apple Books on iPad: only on a tablet held in
   /// landscape (two columns in portrait are too narrow to read), and only
-  /// when the reader has the option on.
+  /// when the reader has the option on. Never in the pane beside a video:
+  /// dragging the divider would switch between one and two pages.
   bool _wantsSpread(Size? size) =>
+      !widget.embedded &&
       _twoPageLayout &&
       size != null &&
       ResponsiveHelper.isTablet(context) &&
@@ -383,6 +460,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
           (progress > 0 || _readProgress == 0 || data['atStart'] == true);
       _atStart = data['atStart'] == true;
       _atEnd = data['atEnd'] == true;
+      widget.sample?.setAtEnd(_atEnd);
       // Page numbers follow the screen's page size (rebuilt after a font
       // or layout change; ready shortly after opening). Scroll mode numbers
       // pages as the same screen would in page mode, as Apple Books does.
@@ -401,6 +479,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       final pages = await EpubReaderBridge.pageInfo(_epubController);
       if (!mounted || cfi != _currentCfi) return;
       final pagesChanged = pages?.current != _pageInfo?.current ||
+          pages?.first != _pageInfo?.first ||
           pages?.total != _pageInfo?.total ||
           pages?.mode != _pageInfo?.mode;
       if (_sectionPagesLeft != remaining ||
@@ -472,6 +551,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         if (_isEpubReady) {
           unawaited(_epubController.setFontSize(fontSize: value.toDouble()));
           _refreshMarksSoon();
+          _keepPlace();
         }
         SharedPreferences.getInstance()
             .then((prefs) => prefs.setInt('epub_font_size', value));
@@ -490,6 +570,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         _refreshMarksSoon();
         if (_isEpubReady) {
           unawaited(_applyReaderTheme());
+          _keepPlace();
         }
         SharedPreferences.getInstance()
             .then((prefs) => prefs.setString('epub_line_spacing', value.name));
@@ -503,6 +584,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         setState(() => _boldText = value);
         if (_isEpubReady) {
           unawaited(_applyReaderTheme());
+          _keepPlace();
         }
         SharedPreferences.getInstance()
             .then((prefs) => prefs.setBool('epub_bold_text', value));
@@ -513,6 +595,11 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
             .then((prefs) => prefs.setDouble('epub_page_brightness', value));
       },
       onPortraitLockChanged: _setPortraitLock,
+      layoutAppliesFullScreenOnly: widget.embedded,
+      readerCanRotate: widget.embedded ||
+          _defaultReaderOrientations().any((o) =>
+              o == DeviceOrientation.landscapeLeft ||
+              o == DeviceOrientation.landscapeRight),
       guideLines: _guideLines,
       onGuideLinesChanged: (value) {
         setState(() => _guideLines = value);
@@ -649,6 +736,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
     setState(() => _readingFont = value);
     if (_isEpubReady) {
       unawaited(_applyReaderTheme());
+      _keepPlace();
     }
     SharedPreferences.getInstance()
         .then((prefs) => prefs.setString('epub_reading_font', value.name));
@@ -666,9 +754,12 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   void _setPortraitLock(bool value) {
     if (_portraitLock == value) return;
     setState(() => _portraitLock = value);
-    unawaited(SystemChrome.setPreferredOrientations(value
-        ? const [DeviceOrientation.portraitUp, DeviceOrientation.portraitDown]
-        : _defaultReaderOrientations()));
+    // Beside a video it is saved for the full-screen reader only.
+    if (!widget.embedded) {
+      unawaited(SystemChrome.setPreferredOrientations(value
+          ? const [DeviceOrientation.portraitUp, DeviceOrientation.portraitDown]
+          : _defaultReaderOrientations()));
+    }
     SharedPreferences.getInstance()
         .then((prefs) => prefs.setBool('epub_portrait_lock', value));
   }
@@ -691,8 +782,9 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       }
       if (mounted)
         setState(() {
-          _error =
-              'This EPUB could not be opened. Tap Retry to download it again.';
+          _error = _isSample
+              ? 'This sample could not be opened. Tap Retry to download it again.'
+              : 'This EPUB could not be opened. Tap Retry to download it again.';
           _localPath = null;
         });
     });
@@ -703,6 +795,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
     _chaptersReady = false;
     _pageDisplayed = false;
     _sectionPagesLeft = null;
+    _helpersReady = false;
     setState(() {
       _viewerGeneration++;
       _localPath = path;
@@ -723,6 +816,11 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       _hasSelection = false;
       _menu = null;
     });
+    _wakePageButtons();
+    if (!_readyReported) {
+      _readyReported = true;
+      widget.onReady?.call();
+    }
     _applyBookLayoutFixes();
     unawaited(applyEpubLinkContrast(_epubController, _isDarkMode).catchError(
         (Object e) => debugPrint('[EPUB] link contrast unavailable: $e')));
@@ -739,7 +837,13 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
           unawaited(_turnPage(forward: forward));
         }
       }, onPagesReady: (key, size, measured, counts) {
-        if (key != null && ((size > 0 && measured) || counts != null)) {
+        // Kept per layout (text size and view size). The pane beside a video
+        // gets a new size with every drag of the divider, so its counts are
+        // not kept (they would pile up on the device).
+        if (!_isSample &&
+            !widget.embedded &&
+            key != null &&
+            ((size > 0 && measured) || counts != null)) {
           unawaited(SharedPreferences.getInstance().then((prefs) async {
             if (size > 0 && measured) {
               await prefs.setInt(_pageSizePrefKey(key), size);
@@ -752,8 +856,11 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         final cfi = _currentCfi;
         if (mounted && generation == _viewerGeneration && cfi != null) {
           unawaited(_refreshSectionPages(cfi));
+          // The notes list shows these numbers.
+          if (_notesOpen) unawaited(_locateNotes());
         }
       });
+
       // The book's location index may be ready already (it is built while
       // the first page shows): number the pages now, without waiting for a
       // page turn.
@@ -767,7 +874,9 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
     if (!mounted || generation != _viewerGeneration) return;
     // Annotations already in memory (made before a reload, or loaded) first,
     // then the saved ones the first time.
-    _reapplyAnnotations();
+    _drawn.clear();
+    _helpersReady = true;
+    _syncMarks();
     if (!_dataLoaded) await _loadData();
   }
 
@@ -776,8 +885,17 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   Future<void> _loadEpub() async {
     File? partFile;
     try {
+      final given = widget.filePath;
+      if (given != null) {
+        if (!await isEpubArchive(File(given))) {
+          throw const FormatException('Not an EPUB archive');
+        }
+        _showLocalEpub(given);
+        return;
+      }
       final userId = await StorageService().getUserId();
       _readerUserId = userId;
+      _attachStore(userId ?? 'guest');
       if (widget.documentId != null && userId != null) {
         final prefs = await SharedPreferences.getInstance();
         _resumeCfi = prefs.getString(
@@ -855,9 +973,8 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       if (partFile != null && await partFile.exists()) await partFile.delete();
       if (mounted) {
         setState(() {
-          _error = e is FormatException
-              ? 'This file is not a valid EPUB. Please contact support.'
-              : 'Could not download this EPUB. Please try again.';
+          // Offline, not bought, access ended, a broken file: said plainly.
+          _error = epubLoadErrorMessage(e, sample: _isSample);
           _isLoading = false;
         });
       }
@@ -866,66 +983,76 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
 
   // ── Load data from backend ────────────────────────────────────────
 
+  /// The annotation store of this book, once the account is known. What was
+  /// not saved the last time is there at once, before the server answers.
+  void _attachStore(String userId) {
+    if (_storeAttached || !mounted) return;
+    _storeAttached = true;
+    final store = _store = EpubAnnotationStore.acquire(
+        documentId: widget.documentId, userId: userId);
+    store
+      ..pageOf = ((cfi) async =>
+          (await EpubReaderBridge.describe(_epubController, [cfi]))
+              .firstOrNull
+              ?.page)
+      ..placeOf = _savePlace
+      ..onSaveFailed = _onSaveFailed
+      ..addListener(_onStoreChanged);
+    unawaited(store.restoreUnsaved());
+  }
+
+  /// The layout page numbers are counted in, as saved with an annotation:
+  /// printed and fixed-layout pages are the same in every layout.
+  String? get _pageLayoutTag {
+    final mode = _pageInfo?.mode;
+    if (mode == null) return null;
+    return mode == 'print' || mode == 'fixed' ? mode : '$mode:$_pageLayoutKey';
+  }
+
+  /// Chapter and page of [cfi], saved with an annotation or bookmark.
+  Future<EpubSavePlace?> _savePlace(String cfi) async {
+    final place =
+        (await EpubReaderBridge.describe(_epubController, [cfi])).firstOrNull;
+    if (place == null) return null;
+    return EpubSavePlace(
+      page: place.page,
+      pageTotal: _pageInfo?.total,
+      layout: _pageLayoutTag,
+      chapterTitle: place.chapter.isEmpty ? null : place.chapter,
+      chapterHref: place.href,
+    );
+  }
+
+  void _onStoreChanged() {
+    if (!mounted) return;
+    setState(() {});
+    _syncMarks();
+    if (_notesOpen &&
+        _store.items.any((a) => a.hasLocation && !_places.containsKey(a.cfi))) {
+      unawaited(_locateNotes());
+    }
+  }
+
+  void _onSaveFailed(EpubAnnotation a) {
+    _showSnack('Not saved to your account yet. It is kept on this phone.',
+        action: SnackBarAction(
+            label: 'Retry',
+            onPressed: () => unawaited(_store.retry(everything: true))));
+  }
+
   Future<void> _loadData() async {
     if (_dataLoaded || widget.documentId == null) return;
     _dataLoaded = true;
 
-    try {
-      final highlights =
-          await _highlightService.getHighlights(widget.documentId!);
-      if (!mounted) return;
-      for (final h in highlights) {
-        final id = h['highlight_id'] as String?;
-        if (id == null) continue;
-        final type = (h['annotation_type'] as String?) ?? 'highlight';
-        final note = (h['note'] as String?)?.trim();
-        final boundsData = h['bounds_data'] as List?;
-        final cfi = (boundsData != null &&
-                boundsData.isNotEmpty &&
-                boundsData.first is Map)
-            ? ((boundsData.first as Map)['text'] as String? ?? '')
-            : '';
-        if (type == 'note') {
-          _standaloneNotes[id] = {
-            'note': note ?? '',
-            'cfi': cfi.startsWith('epubcfi(') ? cfi : null,
-          };
-          continue;
-        }
-        if (!cfi.startsWith('epubcfi(')) continue;
-        final kind = type == 'underline' ? 'underline' : 'highlight';
-        final key = EpubAnnotation.keyFor(kind, cfi);
-        final existing = _annotations[key];
-        if (existing != null) {
-          // Older versions could save the same annotation twice.
-          existing.serverIds.add(id);
-          if ((existing.note ?? '').isEmpty && (note ?? '').isNotEmpty) {
-            existing.note = note;
-          }
-          continue;
-        }
-        final color = (h['color'] as String?) ?? 'yellow';
-        final a = EpubAnnotation(
-          cfi: cfi,
-          type: kind,
-          color: epubHighlightColors.containsKey(color) ? color : 'yellow',
-          text: (h['highlighted_text'] as String?) ?? '',
-          note: (note ?? '').isEmpty ? null : note,
-        )..serverIds.add(id);
-        _annotations[key] = a;
-        _drawAnnotation(a);
-      }
-      setState(() {});
-    } catch (e) {
-      debugPrint('[EPUB] highlights unavailable: $e');
-    }
+    // A failure is shown in the notes panel and tried again by the store.
+    unawaited(_store.load());
 
     try {
       final bookmarks = await _bookmarkService.getBookmarks(widget.documentId!);
       for (final b in bookmarks) {
         final id = b['bookmark_id'] as String?;
-        final cfi = b['note'] as String? ?? '';
-        if (id == null || !cfi.startsWith('epubcfi(')) continue;
+        final cfi = _bookmarkCfiOf(b);
+        if (id == null || cfi == null) continue;
         _bookmarkCfis[id] = cfi;
         final created = DateTime.tryParse('${b['created_at'] ?? ''}');
         if (created != null) _bookmarkDates[id] = created.toLocal();
@@ -959,6 +1086,15 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         !ids.every(_pageBookmarkIds.contains)) {
       setState(() => _pageBookmarkIds = ids);
     }
+  }
+
+  /// Where a saved bookmark is: the server's `location`, else the note
+  /// (where apps up to 2.0.8, and servers before 27 Nov 2026, keep it).
+  static String? _bookmarkCfiOf(Map<String, dynamic> b) {
+    for (final value in [b['location'], b['note']]) {
+      if (value is String && value.startsWith('epubcfi(')) return value;
+    }
+    return null;
   }
 
   /// A stable number for a location: the backend keys a document's
@@ -1007,10 +1143,21 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         _pageBookmarkIds = const [pending];
       });
       try {
+        // The real page only on a server that keys bookmarks by location
+        // (older ones refuse a second bookmark on the same page number).
+        final place = _store.serverSync != null ? await _savePlace(cfi) : null;
+        final real = place != null && place.hasPage;
         final result = await _bookmarkService.addBookmark(
           documentId: widget.documentId!,
-          pageNumber: _bookmarkKey(cfi),
+          pageNumber: real ? place.page! : _bookmarkKey(cfi),
+          // Apps up to 2.0.8 read the location from the note.
           note: cfi,
+          location: cfi,
+          clientId: EpubAnnotation.newLocalId(),
+          chapterTitle: place?.chapterTitle,
+          chapterHref: place?.chapterHref,
+          pageTotal: real ? place.pageTotal : null,
+          pageLayout: real ? place.layout : null,
         );
         if (!mounted) return;
         final id = result['bookmark_id'] as String?;
@@ -1047,8 +1194,8 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         _bookmarkCfis.clear();
         for (final b in bookmarks) {
           final id = b['bookmark_id'] as String?;
-          final cfi = b['note'] as String? ?? '';
-          if (id == null || !cfi.startsWith('epubcfi(')) continue;
+          final cfi = _bookmarkCfiOf(b);
+          if (id == null || cfi == null) continue;
           _bookmarkCfis[id] = cfi;
           final created = DateTime.tryParse('${b['created_at'] ?? ''}');
           if (created != null) _bookmarkDates[id] = created.toLocal();
@@ -1074,9 +1221,24 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
 
   // ── Highlights, underlines and notes ─────────────────────────────
 
-  void _drawAnnotation(EpubAnnotation a) {
-    unawaited(EpubReaderBridge.addAnnotation(_epubController,
-        cfi: a.cfi, type: a.type, color: a.color, hasNote: a.hasNote));
+  /// Makes the marks on the page match the annotations: draws new and
+  /// changed ones, takes away removed ones.
+  void _syncMarks() {
+    if (!_helpersReady || !mounted) return;
+    final live = {for (final a in _store.marks) a.key: a};
+    for (final key in _drawn.keys.toList()) {
+      if (live.containsKey(key)) continue;
+      final old = _drawn.remove(key)!;
+      unawaited(EpubReaderBridge.removeAnnotation(_epubController,
+          cfi: old.cfi, type: old.type));
+    }
+    for (final a in live.values) {
+      final look = '${a.color}|${a.hasNote}';
+      if (_drawn[a.key]?.look == look) continue;
+      _drawn[a.key] = (cfi: a.cfi, type: a.type, look: look);
+      unawaited(EpubReaderBridge.addAnnotation(_epubController,
+          cfi: a.cfi, type: a.type, color: a.color, hasNote: a.hasNote));
+    }
   }
 
   void _showSnack(String message, {SnackBarAction? action}) {
@@ -1100,78 +1262,19 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
     ));
   }
 
-  /// Runs backend work for [a] after any earlier work for it, so a quick
-  /// colour change, note or removal never races the first save.
-  void _sync(EpubAnnotation a, Future<void> Function() work) {
-    a.saving = (a.saving ?? Future<void>.value())
-        .then((_) => work())
-        .catchError((Object e) => debugPrint('[EPUB] annotation sync: $e'));
-  }
-
-  Future<void> _postAnnotation(EpubAnnotation a) async {
-    final documentId = widget.documentId;
-    if (documentId == null || a.removed) return;
-    try {
-      final text = a.text.length > 2000 ? a.text.substring(0, 2000) : a.text;
-      final result = await _highlightService.addHighlight(
-        documentId: documentId,
-        pageNumber: 1,
-        startOffset: 0,
-        endOffset: 0,
-        highlightedText: text,
-        color: a.isHighlight ? a.color : 'blue',
-        note: a.note,
-        annotationType: a.type,
-        boundsData: [
-          {
-            'left': 0,
-            'top': 0,
-            'width': 0,
-            'height': 0,
-            'text': a.cfi,
-            'page_number': 1
-          }
-        ],
-      );
-      final id = result['highlight_id'] as String?;
-      if (id == null) return;
-      if (a.removed) {
-        await _deleteServerIds([id]);
-      } else {
-        a.serverIds.add(id);
-      }
-    } catch (e) {
-      debugPrint('[EPUB] annotation not saved: $e');
-      if (!a.removed) {
-        _showSnack(a.isHighlight
-            ? 'Highlight not saved. Check your connection.'
-            : 'Underline not saved. Check your connection.');
-      }
-    }
-  }
-
-  Future<void> _deleteServerIds(List<String> ids) async {
-    for (final id in ids) {
-      try {
-        await _highlightService.deleteHighlight(id);
-      } catch (e) {
-        debugPrint('[EPUB] annotation $id not deleted: $e');
-      }
-    }
-  }
-
-  List<String> _takeServerIds(EpubAnnotation a) {
-    final ids = List<String>.of(a.serverIds);
-    a.serverIds.clear();
-    return ids;
-  }
-
   /// Highlight or underline the current selection (selection menu or the
   /// bottom bar). Text that is already highlighted is never covered twice:
   /// the new mark joins the ones it overlaps (or recolours the highlight it
   /// lies inside), as in Apple Books.
+  ///
+  /// Without a [color], text that is already highlighted keeps its colour.
   Future<EpubAnnotation?> _annotateSelection(
-      {required String type, String color = 'yellow'}) async {
+      {required String type, String? color}) async {
+    if (_isSample) {
+      _clearSelection();
+      _showSnack(ReaderSample.annotationsMessage);
+      return null;
+    }
     final cfi = _selectedCfi;
     final text = _selectedText ?? '';
     if (cfi == null || cfi.isEmpty) {
@@ -1186,131 +1289,141 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   Future<EpubAnnotation> _addMerged({
     required String cfi,
     required String type,
-    String color = 'yellow',
+    String? color,
     String text = '',
   }) async {
-    final exact = _annotations[EpubAnnotation.keyFor(type, cfi)];
+    final exact = _store[EpubAnnotation.keyFor(type, cfi)];
     if (exact != null) {
-      if (exact.isHighlight) _setHighlightColor(exact, color);
+      if (color != null) _store.setColor(exact, color);
       return exact;
     }
     final overlap =
         await EpubReaderBridge.overlaps(_epubController, cfi: cfi, type: type);
-    final covered = [
+    final covered = <EpubAnnotation>[
       for (final c in overlap?.cfis ?? const <String>[])
-        if (_annotations[EpubAnnotation.keyFor(type, c)] != null)
-          _annotations[EpubAnnotation.keyFor(type, c)]!
+        if (_store[EpubAnnotation.keyFor(type, c)] != null)
+          _store[EpubAnnotation.keyFor(type, c)]!
     ];
-    if (!mounted || overlap == null || covered.isEmpty) {
+    if (overlap == null || covered.isEmpty) {
       return _addAnnotation(cfi: cfi, type: type, color: color, text: text);
     }
     // Inside one existing mark: change its colour, add nothing.
     if (covered.length == 1 && overlap.union == covered.first.cfi) {
-      if (covered.first.isHighlight) _setHighlightColor(covered.first, color);
+      if (color != null) _store.setColor(covered.first, color);
       return covered.first;
     }
+    // Every note is kept: joined on the merged mark, or, when they are too
+    // long for one note, the later ones as page notes at the same place.
     final notes = [
       for (final a in covered)
         if (a.hasNote) a.note!.trim()
     ];
-    _removeAnnotations(covered, offerUndo: false);
+    final joined = joinEpubNotes(notes);
     final merged = _addAnnotation(
       cfi: overlap.union,
       type: type,
-      color: color,
+      color: color ?? covered.first.color,
       text: overlap.text.trim().isNotEmpty ? overlap.text : text,
-      note: notes.isEmpty ? null : _fitNote(notes.join('\n\n')),
+      note: joined ?? notes.first,
+      replaces: covered,
     );
-    merged.replaced = covered;
+    if (joined == null) {
+      for (final a in covered) {
+        if (a.hasNote && a.note!.trim() != notes.first) {
+          _store.add(cfi: a.cfi, type: 'note', note: a.note);
+        }
+      }
+    }
     return merged;
   }
 
   EpubAnnotation _addAnnotation({
     required String cfi,
     required String type,
-    String color = 'yellow',
+    String? color,
     String text = '',
     String? note,
-    bool recordUndo = true,
+    List<EpubAnnotation> replaces = const [],
   }) {
-    final key = EpubAnnotation.keyFor(type, cfi);
-    final existing = _annotations[key];
-    if (existing != null) {
-      if (existing.isHighlight) _setHighlightColor(existing, color);
-      return existing;
+    for (final a in replaces) {
+      _undoStack.remove(a.key);
     }
-    final a = EpubAnnotation(
-        cfi: cfi, type: type, color: color, text: text, note: note);
-    setState(() {
-      _annotations[key] = a;
-      if (recordUndo) {
-        _undoStack
-          ..remove(key)
-          ..add(key);
-      }
-    });
-    _drawAnnotation(a);
-    _sync(a, () => _postAnnotation(a));
+    final a = _store.add(
+        cfi: cfi,
+        type: type,
+        color: color,
+        text: text,
+        note: note,
+        replaces: replaces);
+    _undoStack
+      ..remove(a.key)
+      ..add(a.key);
+    if (mounted) setState(() {});
     return a;
-  }
-
-  void _setHighlightColor(EpubAnnotation a, String color) {
-    if (a.color == color) return;
-    setState(() => a.color = color);
-    _drawAnnotation(a);
-    // The backend has no colour update: save the new colour, then delete
-    // the old row(s).
-    _sync(a, () async {
-      final stale = _takeServerIds(a);
-      await _postAnnotation(a);
-      await _deleteServerIds(stale);
-    });
   }
 
   void _removeAnnotations(List<EpubAnnotation> list, {bool offerUndo = true}) {
     if (list.isEmpty) return;
     setState(() {
       for (final a in list) {
-        a.removed = true;
-        _annotations.remove(a.key);
         _undoStack.remove(a.key);
       }
       _menu = null;
     });
-    for (final a in list) {
-      unawaited(EpubReaderBridge.removeAnnotation(_epubController,
-          cfi: a.cfi, type: a.type));
-      _sync(a, () => _deleteServerIds(_takeServerIds(a)));
-    }
+    _store.remove(list);
     if (!offerUndo) return;
     final single = list.length == 1;
+    final first = list.first;
+    _offerUndo(
+        single
+            ? (first.isPageNote
+                ? 'Note deleted'
+                : first.isHighlight
+                    ? 'Highlight removed'
+                    : 'Underline removed')
+            : 'Highlight and underline removed',
+        list);
+  }
+
+  /// A snack bar that can bring back [removed] (with their notes).
+  void _offerUndo(String message, List<EpubAnnotation> removed) {
     _showSnack(
-      single
-          ? (list.first.isHighlight ? 'Highlight removed' : 'Underline removed')
-          : 'Highlight and underline removed',
+      message,
       action: SnackBarAction(
         label: 'Undo',
         onPressed: () {
-          if (!mounted) return;
-          for (final a in list) {
-            _addAnnotation(
-                cfi: a.cfi,
-                type: a.type,
-                color: a.color,
-                text: a.text,
-                note: a.note);
+          for (final a in removed) {
+            final back = _store.restore(a);
+            _undoStack
+              ..remove(back.key)
+              ..add(back.key);
           }
+          if (mounted) setState(() {});
         },
       ),
     );
   }
 
   void _clearSelection() {
+    _staleSelectionTimer?.cancel();
     _selectedCfi = null;
     _selectedText = null;
     _hasSelection = false;
     if (mounted && _menu != null) setState(() => _menu = null);
     unawaited(EpubReaderBridge.resetSelection(_epubController));
+  }
+
+  /// The text is no longer selected. Touching the bottom bar also deselects
+  /// it, a moment before the button acts on it, so it is forgotten shortly
+  /// after: a Highlight pressed later must not mark text left behind on
+  /// another page.
+  void _forgetSelectionSoon() {
+    _staleSelectionTimer?.cancel();
+    _staleSelectionTimer = Timer(const Duration(milliseconds: 1500), () {
+      if (_hasSelection) return;
+      _selectedCfi = null;
+      _selectedText = null;
+    });
   }
 
   /// A tap normally clears the selection in the book itself; if the book
@@ -1328,7 +1441,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   void _showAnnotationMenu(EpubTapTarget target) {
     final keys = [
       for (final hit in target.annotations)
-        if (_annotations.containsKey(EpubAnnotation.keyFor(hit.type, hit.cfi)))
+        if (_store[EpubAnnotation.keyFor(hit.type, hit.cfi)] != null)
           EpubAnnotation.keyFor(hit.type, hit.cfi)
     ];
     final box = _bookKey.currentContext?.findRenderObject() as RenderBox?;
@@ -1361,7 +1474,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
     }
     final items = [
       for (final key in menu.keys)
-        if (_annotations[key] != null) _annotations[key]!
+        if (_store[key] != null) _store[key]!
     ];
     if (items.isEmpty) return const SizedBox.shrink();
     final highlight = items.where((a) => a.isHighlight).firstOrNull;
@@ -1378,7 +1491,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       onColor: (color) {
         setState(() => _menu = null);
         if (highlight != null) {
-          _setHighlightColor(highlight, color);
+          _store.setColor(highlight, color);
         } else {
           _addAnnotation(
               cfi: primary.cfi,
@@ -1407,440 +1520,227 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
     );
   }
 
-  void _editNote(EpubAnnotation a, {VoidCallback? onSaved}) {
-    _showNoteEditor(
+  void _editNote(EpubAnnotation a) {
+    final store = _store;
+    final isDark = _readerIsDark;
+    unawaited(showEpubNoteEditor(
+      context,
       title: (a.note ?? '').isEmpty ? 'Add Note' : 'Edit Note',
-      quote: a.text,
+      dark: isDark,
+      accent: _readerAccent,
+      quote: a.isPageNote ? '' : a.text,
+      quoteFill: a.isHighlight && !a.isPageNote
+          ? epubHighlightFill(a.color, dark: isDark)
+          : null,
       initial: a.note ?? '',
       allowEmpty: true,
+      draft: store.drafts[a.key]?.text,
+      onDraft: (text) => store.setDraft(a.key, text, cfi: a.cfi),
+      // Saved whatever happened meanwhile (the mark removed, the book
+      // closed): the store brings a removed mark back rather than lose text.
       onSave: (text) {
-        // Removed while the editor was open (Undo, Notes panel): drawing it
-        // again would leave a mark on the page that no longer exists.
-        if (!mounted || a.removed) return;
-        final note = text.trim().isEmpty ? null : _fitNote(text.trim());
-        if (note == a.note) return;
-        setState(() => a.note = note);
-        onSaved?.call();
-        // Shows (or hides) the note dot after the marked text.
-        _drawAnnotation(a);
-        _sync(a, () async {
-          if (a.removed) return;
-          if (a.serverIds.isEmpty) {
-            // Not saved yet (or the first save failed): save it with the note.
-            await _postAnnotation(a);
-            return;
-          }
-          try {
-            await _highlightService.updateHighlightNote(
-                a.serverIds.first, note);
-          } catch (e) {
-            debugPrint('[EPUB] note not saved: $e');
-            _showSnack('Note not saved. Check your connection.');
-          }
-        });
+        if (a.isPageNote && text.trim().isEmpty) {
+          _undoStack.remove(a.key);
+        }
+        store.setNote(a, text);
       },
-    );
+    ));
   }
 
-  /// The backend keeps notes up to 500 characters.
-  static String _fitNote(String note) =>
-      note.length <= 500 ? note : '${note.substring(0, 499)}…';
-
-  void _deleteStandaloneNote(String id, {bool offerUndo = true}) {
-    final removed = _standaloneNotes[id];
-    if (removed == null) return;
-    setState(() {
-      _standaloneNotes.remove(id);
-      _undoStack.remove(id);
-    });
-    _highlightService.deleteHighlight(id).catchError((_) {});
-    if (!offerUndo) return;
-    _showSnack('Note deleted',
-        action: SnackBarAction(
-          label: 'Undo',
-          onPressed: () => _saveStandaloneNote(removed['note'] as String? ?? '',
-              cfi: removed['cfi'] as String?),
-        ));
-  }
+  bool get _readerIsDark => readingThemeIsDark(_readingTheme,
+      Provider.of<ThemeProvider>(context, listen: false).isDarkMode);
 
   /// Undoes the most recent highlight, underline or note (like the PDF
-  /// reader's Undo).
-  void _undoLast([StateSetter? setSheetState]) {
+  /// reader's Undo). Text that goes with it can be brought back.
+  void _undoLast() {
     while (_undoStack.isNotEmpty) {
-      final id = _undoStack.removeLast();
-      final a = _annotations[id];
-      if (a != null) {
-        _removeAnnotations([a], offerUndo: false);
-        // A merged mark gives back the marks it joined.
-        for (final old in a.replaced) {
-          _addAnnotation(
-              cfi: old.cfi,
-              type: old.type,
-              color: old.color,
-              text: old.text,
-              note: old.note,
-              recordUndo: false);
-        }
-        _showSnack(a.isHighlight ? 'Highlight undone' : 'Underline undone');
-        break;
+      final a = _store[_undoStack.removeLast()];
+      if (a == null) continue;
+      _removeAnnotations([a], offerUndo: false);
+      // A merged mark gives back the marks it joined.
+      for (final old in a.replaced) {
+        _store.restore(old);
       }
-      if (_standaloneNotes.containsKey(id)) {
-        _deleteStandaloneNote(id, offerUndo: false);
-        _showSnack('Note undone');
-        break;
+      final message = a.isPageNote
+          ? 'Note undone'
+          : a.isHighlight
+              ? 'Highlight undone'
+              : 'Underline undone';
+      if (a.hasNote && a.replaced.isEmpty) {
+        _offerUndo(a.isPageNote ? message : '$message, with its note', [a]);
+      } else {
+        _showSnack(message);
       }
+      break;
     }
     if (mounted) setState(() {});
-    setSheetState?.call(() {});
+    _placesChanged.value++;
   }
 
   // ── Notes panel ───────────────────────────────────────────────────
 
-  /// Notes & Highlights: everything marked in this book, in book order and
-  /// grouped by chapter, with page numbers. Tap an item to go there.
+  /// Notes & Highlights: everything marked in this book, by chapter or most
+  /// recent first, with page numbers. Tap an item to go there.
   Future<void> _showNotesPanel() async {
     _clearSelection();
-    final places = <String, EpubPlace>{};
-    final order = <String, int>{};
-    Future<void> locate() async {
-      final cfis = <String>{
-        for (final a in _annotations.values) a.cfi,
-        for (final n in _standaloneNotes.values)
-          if (n['cfi'] is String) n['cfi'] as String,
-      }.toList();
-      final found = await EpubReaderBridge.describe(_epubController, cfis);
-      places
-        ..clear()
-        ..addEntries(found.map((p) => MapEntry(p.cfi, p)));
-      order
-        ..clear()
-        ..addEntries(found.indexed.map((e) => MapEntry(e.$2.cfi, e.$1)));
+    if (_isSample) {
+      _showSnack(ReaderSample.annotationsMessage);
+      return;
     }
-
-    await locate();
+    // Not loaded (offline when the book was opened): try again now.
+    if (!_store.loaded && !_store.loading) unawaited(_store.load());
+    final prefs = await SharedPreferences.getInstance();
     if (!mounted) return;
-    final isDark = readingThemeIsDark(_readingTheme,
-        Provider.of<ThemeProvider>(context, listen: false).isDarkMode);
+    final isDark = _readerIsDark;
     final isTablet = ResponsiveHelper.isTablet(context);
-    final bgColor = isDark ? AppColors.darkCardBackground : Colors.white;
-    final textColor =
-        isDark ? AppColors.darkTextPrimary : const Color(0xFF1C1C1E);
-    final mutedColor =
-        isDark ? AppColors.darkTextSecondary : const Color(0xFF6B6B70);
-    final dividerColor =
-        isDark ? AppColors.darkDivider : const Color(0xFFEDEDF0);
-
-    await showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: bgColor,
-      isScrollControlled: true,
-      useSafeArea: true,
-      shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-      builder: (sheetContext) {
-        return StatefulBuilder(builder: (sheetContext, setSheetState) {
-          void refresh() {
-            locate().then((_) {
-              if (sheetContext.mounted) setSheetState(() {});
-            });
-          }
-
-          final items = _notesItems(places, order);
-          // Chapter headers between groups.
-          final rows = <Object>[];
-          String? chapter;
-          for (final item in items) {
-            final label = item.cfi == null
-                ? 'Other notes'
-                : (item.chapter.isEmpty ? 'This book' : item.chapter);
-            if (label != chapter) {
-              rows.add(label);
-              chapter = label;
-            }
-            rows.add(item);
-          }
-          return DraggableScrollableSheet(
-            initialChildSize: 0.6,
-            minChildSize: 0.35,
-            maxChildSize: 0.92,
-            expand: false,
-            builder: (context, scrollController) {
-              return Column(children: [
-                Center(
-                    child: Container(
-                        width: 36,
-                        height: 4,
-                        margin: const EdgeInsets.only(top: 10, bottom: 14),
-                        decoration: BoxDecoration(
-                            color: isDark ? Colors.white24 : Colors.black12,
-                            borderRadius: BorderRadius.circular(2)))),
-                Padding(
-                    padding:
-                        EdgeInsets.symmetric(horizontal: isTablet ? 24 : 20),
-                    child: Row(children: [
-                      Text('Notes & Highlights',
-                          style: TextStyle(
-                              fontFamily: 'SF Pro Display',
-                              fontWeight: FontWeight.w700,
-                              fontSize: 19,
-                              color: textColor)),
-                      if (items.isNotEmpty) ...[
-                        const SizedBox(width: 8),
-                        Text('${items.length}',
-                            style: TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w600,
-                                color: mutedColor)),
-                      ],
-                      const Spacer(),
-                      if (_undoStack.isNotEmpty) ...[
-                        _headerButton('Undo', Icons.undo, AppColors.error, () {
-                          _undoLast(setSheetState);
-                          refresh();
-                        }),
-                        const SizedBox(width: 8),
-                      ],
-                      _headerButton('Note', Icons.add, _readerAccent,
-                          () => _addPageNote(onSaved: refresh)),
-                    ])),
-                const SizedBox(height: 12),
-                Divider(height: 1, color: dividerColor),
-                Expanded(
-                  child: items.isEmpty
-                      ? Center(
-                          child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 36),
-                          child:
-                              Column(mainAxisSize: MainAxisSize.min, children: [
-                            Icon(Icons.edit_note_rounded,
-                                size: 44, color: mutedColor),
-                            const SizedBox(height: 10),
-                            Text('No highlights or notes yet',
-                                style: TextStyle(
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.w600,
-                                    color: textColor)),
-                            const SizedBox(height: 6),
-                            Text(
-                                'Touch and hold text to highlight it, or tap '
-                                'Note to write one for this page.',
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                    fontSize: 13.5,
-                                    height: 1.4,
-                                    color: mutedColor)),
-                          ]),
-                        ))
-                      : ListView.builder(
-                          controller: scrollController,
-                          padding: const EdgeInsets.only(bottom: 24),
-                          itemCount: rows.length,
-                          itemBuilder: (_, index) {
-                            final row = rows[index];
-                            if (row is String) {
-                              return Padding(
-                                padding: EdgeInsets.fromLTRB(
-                                    isTablet ? 24 : 20, 18, 20, 6),
-                                child: Text(row.toUpperCase(),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                        fontSize: 11.5,
-                                        fontWeight: FontWeight.w600,
-                                        letterSpacing: 0.6,
-                                        color: mutedColor)),
-                              );
-                            }
-                            return _notesRow(row as _NotesItem,
-                                isDark: isDark,
-                                textColor: textColor,
-                                mutedColor: mutedColor,
-                                sheetContext: sheetContext, onChanged: () {
-                              setSheetState(() {});
-                              refresh();
-                            });
-                          },
-                        ),
-                ),
-              ]);
+    _notesOpen = true;
+    unawaited(_locateNotes());
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        backgroundColor: EpubSheetColors.of(dark: isDark).background,
+        isScrollControlled: true,
+        useSafeArea: true,
+        shape: const RoundedRectangleBorder(
+            borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+        builder: (sheetContext) => DraggableScrollableSheet(
+          initialChildSize: 0.6,
+          minChildSize: 0.35,
+          maxChildSize: 0.92,
+          expand: false,
+          builder: (context, scrollController) => EpubNotesPanel(
+            controller: scrollController,
+            changes: Listenable.merge([_store, _placesChanged]),
+            entries: _notesEntries,
+            dark: isDark,
+            accent: _readerAccent,
+            isTablet: isTablet,
+            initialSort: notesSortFromName(prefs.getString('epub_notes_sort')),
+            onSortChanged: (sort) =>
+                unawaited(prefs.setString('epub_notes_sort', sort.name)),
+            undoCount: () => _undoStack.length,
+            unsavedCount: () => _store.unsavedCount,
+            loading: () => _store.loading,
+            loadFailed: () => _store.loadError != null && !_store.loaded,
+            onRetry: () => unawaited(_store.retry(everything: true)),
+            onUndo: _undoLast,
+            onAdd: _addPageNote,
+            onOpen: (entry) {
+              Navigator.pop(sheetContext);
+              _displayCfi(entry.annotation.cfi, flash: true);
             },
-          );
-        });
-      },
-    );
+            onEdit: (entry) => entry.draftKey != null
+                ? _addPageNote(draftKey: entry.draftKey)
+                : _editNote(entry.annotation),
+            onDelete: _deleteFromPanel,
+          ),
+        ),
+      );
+    } finally {
+      _notesOpen = false;
+      _locateSerial++;
+    }
   }
 
-  List<_NotesItem> _notesItems(
-      Map<String, EpubPlace> places, Map<String, int> order) {
-    const unknown = 1 << 30;
-    final items = <_NotesItem>[
-      for (final a in _annotations.values)
-        _NotesItem(
+  List<EpubNotesEntry> _notesEntries() {
+    final entries = [
+      for (final a in _store.items)
+        EpubNotesEntry(
           annotation: a,
-          cfi: a.cfi,
-          chapter: places[a.cfi]?.chapter ?? '',
-          page: places[a.cfi]?.page,
-          order: order[a.cfi] ?? unknown,
-        ),
-      for (final e in _standaloneNotes.entries)
-        _NotesItem(
-          noteId: e.key,
-          note: e.value['note'] as String? ?? '',
-          cfi: e.value['cfi'] as String?,
-          chapter: places[e.value['cfi']]?.chapter ?? '',
-          page: places[e.value['cfi']]?.page,
-          order: e.value['cfi'] == null
-              ? unknown * 2
-              : (order[e.value['cfi']] ?? unknown),
+          // Placed by the open book; until then, where it was saved (the
+          // page only if it was counted in this same layout).
+          chapter: _places[a.cfi]?.chapter.isNotEmpty == true
+              ? _places[a.cfi]!.chapter
+              : a.chapterTitle ?? '',
+          page: _places[a.cfi]?.page ?? a.pageIn(_pageLayoutTag),
+          draft: _store.drafts[a.key]?.text,
         ),
     ];
-    items.sort((a, b) => a.order.compareTo(b.order));
-    return items;
+    // Text of a page note that was never saved (the app was closed while it
+    // was being written).
+    for (final d in _store.drafts.entries) {
+      if (_store[d.key] != null) continue;
+      final cfi = d.value.cfi ?? '';
+      entries.add(EpubNotesEntry(
+        annotation:
+            EpubAnnotation(cfi: cfi, type: 'note', localId: 'draft-${d.key}'),
+        chapter: _places[cfi]?.chapter ?? '',
+        page: _places[cfi]?.page,
+        draft: d.value.text,
+        draftKey: d.key,
+      ));
+    }
+    return entries;
   }
 
-  Widget _notesRow(
-    _NotesItem item, {
-    required bool isDark,
-    required Color textColor,
-    required Color mutedColor,
-    required BuildContext sheetContext,
-    required VoidCallback onChanged,
-  }) {
-    final a = item.annotation;
-    final ink = isDark ? const Color(0xFF8ABFFF) : const Color(0xFF1565C0);
-    final color = a == null
-        ? _readerAccent
-        : a.isHighlight
-            ? epubHighlightColors[a.color] ?? epubHighlightColors['yellow']!
-            : ink;
-    final quote = a?.text.trim() ?? '';
-    final note = (a != null ? a.note ?? '' : item.note).trim();
-    final kind = a == null
-        ? 'Note'
-        : '${a.isHighlight ? 'Highlight' : 'Underline'}${a.hasNote ? ' · Note' : ''}';
-    final meta = [if (item.page != null) 'Page ${item.page}', kind].join(' · ');
+  /// Finds the chapter and page of everything in the notes list, then the
+  /// exact pages, one chapter at a time.
+  Future<void> _locateNotes() async {
+    final serial = ++_locateSerial;
+    bool stopped() => !mounted || !_notesOpen || serial != _locateSerial;
+    final cfis = <String>{
+      for (final a in _store.items)
+        if (a.hasLocation) a.cfi,
+      for (final d in _store.drafts.values)
+        if ((d.cfi ?? '').startsWith('epubcfi(')) d.cfi!,
+    }.toList();
+    final found = await EpubReaderBridge.describe(_epubController, cfis);
+    if (stopped()) return;
+    _places = {for (final p in found) p.cfi: p};
+    _placesChanged.value++;
 
-    void open() {
-      final cfi = item.cfi;
-      if (cfi == null) return;
-      Navigator.pop(sheetContext);
-      _displayCfi(cfi);
+    final view = _bookViewSize;
+    if (_pageInfo?.mode != 'screen' || view == null || view.isEmpty) return;
+    final byChapter = <int, List<String>>{};
+    for (final p in found) {
+      final chapter = epubSpineIndex(p.cfi);
+      if (chapter != null) byChapter.putIfAbsent(chapter, () => []).add(p.cfi);
     }
-
-    Future<void> delete() async {
-      if (note.isNotEmpty) {
-        final ok = await _confirm(
-          title: a == null ? 'Delete this note?' : 'Delete highlight and note?',
-          message: 'This cannot be undone.',
-          action: 'Delete',
-        );
-        if (ok != true) return;
-      }
-      if (a != null) {
-        _removeAnnotations([a], offerUndo: note.isEmpty);
-      } else if (item.noteId != null) {
-        _deleteStandaloneNote(item.noteId!, offerUndo: false);
-      }
-      onChanged();
-    }
-
-    void edit() {
-      if (a != null) {
-        _editNote(a, onSaved: onChanged);
-      } else if (item.noteId != null) {
-        _editStandaloneNote(item.noteId!, onSaved: onChanged);
+    for (final group in byChapter.values) {
+      final pages = await EpubReaderBridge.exactPages(_epubController, group,
+          width: view.width, height: view.height, spread: _isSpread);
+      if (stopped()) return;
+      // Busy counting the book: asked again when that is done.
+      if (pages == null) continue;
+      var changed = false;
+      final updated = Map<String, EpubPlace>.of(_places);
+      pages.forEach((cfi, page) {
+        final p = updated[cfi];
+        if (p == null || p.page == page) return;
+        updated[cfi] =
+            EpubPlace(cfi: cfi, chapter: p.chapter, page: page, href: p.href);
+        changed = true;
+      });
+      if (changed) {
+        _places = updated;
+        _placesChanged.value++;
       }
     }
-
-    return InkWell(
-      onTap: item.cfi == null ? edit : open,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(20, 10, 6, 10),
-        child: IntrinsicHeight(
-          child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            Container(
-                width: 4,
-                decoration: BoxDecoration(
-                    color: color, borderRadius: BorderRadius.circular(2))),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (quote.isNotEmpty)
-                    Text(quote,
-                        maxLines: 3,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                            fontSize: 14,
-                            height: 1.38,
-                            color: textColor.withValues(alpha: 0.88),
-                            fontStyle: FontStyle.italic)),
-                  if (note.isNotEmpty)
-                    Padding(
-                      padding: EdgeInsets.only(top: quote.isEmpty ? 0 : 6),
-                      child: Text(note,
-                          maxLines: 4,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                              fontSize: 14,
-                              height: 1.38,
-                              fontWeight: FontWeight.w500,
-                              color: textColor)),
-                    ),
-                  const SizedBox(height: 6),
-                  Text(meta,
-                      style: TextStyle(fontSize: 11.5, color: mutedColor)),
-                ],
-              ),
-            ),
-            Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-              IconButton(
-                tooltip: note.isEmpty ? 'Add note' : 'Edit note',
-                visualDensity: VisualDensity.compact,
-                icon: Icon(
-                    note.isEmpty
-                        ? Icons.note_add_outlined
-                        : Icons.edit_note_rounded,
-                    size: 21,
-                    color: _readerAccent),
-                onPressed: edit,
-              ),
-              IconButton(
-                tooltip: 'Delete',
-                visualDensity: VisualDensity.compact,
-                icon: Icon(Icons.delete_outline,
-                    size: 20, color: AppColors.error.withValues(alpha: 0.8)),
-                onPressed: delete,
-              ),
-            ]),
-          ]),
-        ),
-      ),
-    );
   }
 
-  Widget _headerButton(
-      String label, IconData icon, Color color, VoidCallback onTap) {
-    return Material(
-      color: color.withValues(alpha: 0.12),
-      borderRadius: BorderRadius.circular(16),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(16),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-          child: Row(mainAxisSize: MainAxisSize.min, children: [
-            Icon(icon, size: 15, color: color),
-            const SizedBox(width: 4),
-            Text(label,
-                style: TextStyle(
-                    fontSize: 13, fontWeight: FontWeight.w600, color: color)),
-          ]),
-        ),
-      ),
-    );
+  Future<void> _deleteFromPanel(EpubNotesEntry entry) async {
+    final a = entry.annotation;
+    final draftKey = entry.draftKey;
+    final hasText = draftKey != null || a.hasNote;
+    if (hasText) {
+      final ok = await _confirm(
+        title: draftKey != null
+            ? 'Delete this draft?'
+            : a.isPageNote
+                ? 'Delete this note?'
+                : 'Delete highlight and note?',
+        message: 'This cannot be undone.',
+        action: 'Delete',
+      );
+      if (ok != true || !mounted) return;
+    }
+    if (draftKey != null) {
+      _store.setDraft(draftKey, null);
+      _placesChanged.value++;
+    } else {
+      _store.setDraft(a.key, null);
+      _removeAnnotations([a], offerUndo: !hasText);
+    }
   }
 
   Future<bool?> _confirm(
@@ -1866,11 +1766,15 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
     );
   }
 
-  /// A note for the current page (not attached to selected text).
-  Future<void> _addPageNote({VoidCallback? onSaved}) async {
-    final cfi = _currentCfi;
+  /// A note for the current page (not attached to selected text). With a
+  /// [draftKey], one that was being written and never saved.
+  Future<void> _addPageNote({String? draftKey}) async {
+    final store = _store;
+    final key = draftKey ?? EpubAnnotationStore.newNoteKey;
+    final draft = store.drafts[key];
+    final cfi = draft?.cfi ?? _currentCfi;
     String? where;
-    if (cfi != null) {
+    if (cfi != null && cfi.startsWith('epubcfi(')) {
       final place =
           (await EpubReaderBridge.describe(_epubController, [cfi])).firstOrNull;
       if (!mounted) return;
@@ -1879,266 +1783,20 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         if ((place?.chapter ?? '').isNotEmpty) place!.chapter,
       ].join(' · ');
     }
-    _showNoteEditor(
+    unawaited(showEpubNoteEditor(
+      context,
       title: 'New Note',
+      dark: _readerIsDark,
+      accent: _readerAccent,
       subtitle: (where ?? '').isEmpty ? null : where,
-      onSave: (note) async {
-        await _saveStandaloneNote(note, cfi: cfi);
-        onSaved?.call();
+      draft: draft?.text,
+      onDraft: (text) => store.setDraft(key, text, cfi: cfi),
+      onSave: (note) {
+        final a = store.add(cfi: cfi ?? '', type: 'note', note: note);
+        _undoStack.add(a.key);
+        if (mounted) setState(() {});
       },
-    );
-  }
-
-  void _editStandaloneNote(String id, {VoidCallback? onSaved}) {
-    final current = _standaloneNotes[id];
-    if (current == null) return;
-    _showNoteEditor(
-      title: 'Edit Note',
-      initial: current['note'] as String? ?? '',
-      allowEmpty: true,
-      onSave: (text) async {
-        final note = text.trim();
-        if (note.isEmpty) {
-          _deleteStandaloneNote(id);
-          onSaved?.call();
-          return;
-        }
-        setState(() => current['note'] = note);
-        onSaved?.call();
-        try {
-          await _highlightService.updateHighlightNote(id, note);
-        } catch (e) {
-          debugPrint('[EPUB] note not saved: $e');
-          _showSnack('Note not saved. Check your connection.');
-        }
-      },
-    );
-  }
-
-  /// Note editor sheet, shared by page notes and notes on highlights:
-  /// Cancel / title / Save, as in Apple's apps. Unsaved text is never lost
-  /// silently; an existing note can be deleted here.
-  void _showNoteEditor({
-    required String title,
-    required ValueChanged<String> onSave,
-    String initial = '',
-    String quote = '',
-    String? subtitle,
-    bool allowEmpty = false,
-  }) {
-    final isDark = readingThemeIsDark(_readingTheme,
-        Provider.of<ThemeProvider>(context, listen: false).isDarkMode);
-    final bgColor = isDark ? AppColors.darkCardBackground : Colors.white;
-    final textColor =
-        isDark ? AppColors.darkTextPrimary : const Color(0xFF1C1C1E);
-    final mutedColor =
-        isDark ? AppColors.darkTextSecondary : const Color(0xFF6B6B70);
-    final noteCtrl = TextEditingController(text: initial);
-    final original = initial.trim();
-
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: bgColor,
-      isScrollControlled: true,
-      isDismissible: false,
-      enableDrag: false,
-      useSafeArea: true,
-      shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-      builder: (ctx) => StatefulBuilder(builder: (ctx, setEditor) {
-        final value = noteCtrl.text.trim();
-        final dirty = value != original;
-        final canSave =
-            dirty && (value.isNotEmpty || (allowEmpty && original.isNotEmpty));
-
-        Future<void> close() async {
-          if (dirty && value.isNotEmpty) {
-            final discard = await showDialog<bool>(
-              context: ctx,
-              builder: (d) => AlertDialog(
-                title: const Text('Discard changes?'),
-                content: const Text('Your note has not been saved.'),
-                actions: [
-                  TextButton(
-                      onPressed: () => Navigator.pop(d, false),
-                      child: const Text('Keep Editing')),
-                  TextButton(
-                      onPressed: () => Navigator.pop(d, true),
-                      child: const Text('Discard',
-                          style: TextStyle(color: AppColors.error))),
-                ],
-              ),
-            );
-            if (discard != true) return;
-          }
-          if (ctx.mounted) Navigator.pop(ctx);
-        }
-
-        void save() {
-          if (!canSave) return;
-          Navigator.pop(ctx);
-          onSave(value);
-        }
-
-        return PopScope(
-          canPop: !dirty,
-          onPopInvokedWithResult: (didPop, _) {
-            if (!didPop) close();
-          },
-          child: Padding(
-            padding:
-                EdgeInsets.only(bottom: MediaQuery.of(ctx).viewInsets.bottom),
-            child: SafeArea(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
-                    child: Row(children: [
-                      TextButton(
-                          onPressed: close,
-                          child: Text('Cancel',
-                              style:
-                                  TextStyle(fontSize: 16, color: mutedColor))),
-                      Expanded(
-                          child: Text(title,
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                  fontFamily: 'SF Pro Display',
-                                  fontWeight: FontWeight.w600,
-                                  fontSize: 17,
-                                  color: textColor))),
-                      TextButton(
-                          onPressed: canSave ? save : null,
-                          child: Text('Save',
-                              style: TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w700,
-                                  color: canSave
-                                      ? _readerAccent
-                                      : mutedColor.withValues(alpha: 0.5)))),
-                    ]),
-                  ),
-                  if (subtitle != null)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 2),
-                      child: Text(subtitle,
-                          textAlign: TextAlign.center,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 12.5, color: mutedColor)),
-                    ),
-                  if (quote.trim().isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
-                      child: Container(
-                        padding: const EdgeInsets.only(left: 10),
-                        decoration: BoxDecoration(
-                            border: Border(
-                                left: BorderSide(
-                                    color: _readerAccent, width: 3))),
-                        child: Text(quote.trim(),
-                            maxLines: 3,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                                fontSize: 13.5,
-                                height: 1.35,
-                                fontStyle: FontStyle.italic,
-                                color: mutedColor)),
-                      ),
-                    ),
-                  Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
-                      child: TextField(
-                          controller: noteCtrl,
-                          minLines: 4,
-                          maxLines: 8,
-                          maxLength: 500,
-                          autofocus: true,
-                          textCapitalization: TextCapitalization.sentences,
-                          onChanged: (_) => setEditor(() {}),
-                          style: TextStyle(
-                              color: textColor, fontSize: 15, height: 1.45),
-                          decoration: InputDecoration(
-                              hintText: 'Write your note…',
-                              hintStyle: TextStyle(
-                                  color: mutedColor.withValues(alpha: 0.7)),
-                              filled: true,
-                              fillColor: isDark
-                                  ? AppColors.darkSurface
-                                  : const Color(0xFFF6F6F8),
-                              border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: BorderSide.none),
-                              focusedBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(12),
-                                  borderSide: BorderSide(
-                                      color: _readerAccent, width: 1.5))))),
-                  if (allowEmpty && original.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: TextButton.icon(
-                          onPressed: () {
-                            Navigator.pop(ctx);
-                            onSave('');
-                          },
-                          icon: const Icon(Icons.delete_outline,
-                              size: 18, color: AppColors.error),
-                          label: const Text('Delete Note',
-                              style: TextStyle(color: AppColors.error)),
-                        ),
-                      ),
-                    ),
-                  const SizedBox(height: 8),
-                ],
-              ),
-            ),
-          ),
-        );
-      }),
-    ).whenComplete(() {
-      // Disposed after the sheet's closing animation.
-      Future<void>.delayed(const Duration(milliseconds: 400), noteCtrl.dispose);
-    });
-  }
-
-  Future<void> _saveStandaloneNote(String note, {String? cfi}) async {
-    if (widget.documentId == null || note.trim().isEmpty) return;
-    try {
-      final result = await _highlightService.addHighlight(
-        documentId: widget.documentId!,
-        pageNumber: 1,
-        startOffset: 0,
-        endOffset: 0,
-        highlightedText: '',
-        color: 'yellow',
-        annotationType: 'note',
-        note: _fitNote(note.trim()),
-        boundsData: cfi == null
-            ? null
-            : [
-                {
-                  'left': 0,
-                  'top': 0,
-                  'width': 0,
-                  'height': 0,
-                  'text': cfi,
-                  'page_number': 1
-                }
-              ],
-      );
-      final id = result['highlight_id'] as String?;
-      if (id == null || !mounted) return;
-      setState(() {
-        _standaloneNotes[id] = {'note': _fitNote(note.trim()), 'cfi': cfi};
-        _undoStack.add(id);
-      });
-    } catch (_) {
-      _showSnack('Note not saved. Check your connection.');
-    }
+    ));
   }
 
   // ── Build ─────────────────────────────────────────────────────────
@@ -2172,7 +1830,10 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
           // A location/search keyboard must not resize epub.js mid-navigation.
           resizeToAvoidBottomInset: false,
           backgroundColor: backgroundColor,
-          appBar: AppBar(
+          // Beside a video the video screen sets the status bar.
+          appBar: widget.embedded
+              ? null
+              : AppBar(
               toolbarHeight: 0,
               backgroundColor: _chromeVisible ? toolbarColor : pageColor,
               elevation: 0,
@@ -2189,7 +1850,10 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                 pageColor: pageColor,
                 // Hidden (immersive, as in Apple Books): just the book title.
                 immersive: _immersiveBar(
-                    top: true, text: widget.title, inset: 0, isDark: isDark),
+                    top: true,
+                    text: _isSample ? 'Sample · ${widget.title}' : widget.title,
+                    inset: 0,
+                    isDark: isDark),
                 chrome: Column(children: [
                   _buildToolbar(isDark, textColor, toolbarColor, isTablet),
                   // Chapter + progress indicator. Space is reserved even
@@ -2221,6 +1885,10 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                                         : Colors.grey[500]),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis)),
+                        if (_store.unsavedCount > 0) ...[
+                          _buildUnsavedChip(isDark),
+                          const SizedBox(width: 6),
+                        ],
                         // Tap the page number (or percentage) to jump.
                         GestureDetector(
                           onTap: _showGoToDialog,
@@ -2271,14 +1939,48 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                     inset: steadyMedia.padding.bottom,
                     isDark: isDark),
                 // Reserved (invisible, not tappable) until the book is ready.
-                chrome: Visibility(
-                  visible: _isEpubReady,
-                  maintainSize: true,
-                  maintainAnimation: true,
-                  maintainState: true,
-                  child: _buildBottomActionBar(isDark, isTablet),
-                )),
+                chrome: Column(mainAxisSize: MainAxisSize.min, children: [
+                  _buildPageIndicator(isDark, pageColor),
+                  Visibility(
+                    visible: _isEpubReady,
+                    maintainSize: true,
+                    maintainAnimation: true,
+                    maintainState: true,
+                    child: _buildBottomActionBar(isDark, isTablet),
+                  ),
+                ])),
           ]),
+        ),
+      ),
+    );
+  }
+
+  /// Notes or highlights that are on this phone only: tap to save them now.
+  Widget _buildUnsavedChip(bool isDark) {
+    final count = _store.unsavedCount;
+    final color = isDark ? AppColors.darkTextPrimary : AppColors.textPrimary;
+    return Semantics(
+      button: true,
+      liveRegion: true,
+      label: '$count not saved to your account. Try again',
+      onTap: () => unawaited(_store.retry(everything: true)),
+      child: ExcludeSemantics(
+        child: GestureDetector(
+          onTap: () => unawaited(_store.retry(everything: true)),
+          behavior: HitTestBehavior.opaque,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            decoration: BoxDecoration(
+                color: AppColors.warning.withValues(alpha: 0.2),
+                borderRadius: BorderRadius.circular(10)),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(Icons.sync_problem_outlined, size: 12, color: color),
+              const SizedBox(width: 4),
+              Text('$count not saved',
+                  style: TextStyle(
+                      fontSize: 11, fontWeight: FontWeight.w600, color: color)),
+            ]),
+          ),
         ),
       ),
     );
@@ -2287,8 +1989,13 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   /// Shows or hides the reader controls. The book keeps its size either
   /// way (see build), so the text never moves.
   void _toggleChrome() {
+    // The pane beside a video keeps its controls: its close button is there.
+    if (widget.embedded) return;
     if (_chromeVisible) FocusManager.instance.primaryFocus?.unfocus();
     setState(() => _chromeVisible = !_chromeVisible);
+    // The page arrows come back with the controls, fully visible for a few
+    // seconds (in full screen they are gone; see EpubPageArrow).
+    if (_chromeVisible) _wakePageButtons();
   }
 
   /// A band of reader controls ([chrome]) that keeps its space while the
@@ -2309,8 +2016,21 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         maintainState: true,
         child: chrome,
       ),
+      // Full screen: the title / position line in the band's place. A tap
+      // on it brings the controls back too (it used to do nothing, so the
+      // next tap went to the page).
       if (!_chromeVisible)
-        Positioned.fill(child: ColoredBox(color: pageColor, child: immersive)),
+        Positioned.fill(
+          child: Semantics(
+            button: true,
+            onTapHint: 'show the reader controls',
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _toggleChrome,
+              child: ColoredBox(color: pageColor, child: immersive),
+            ),
+          ),
+        ),
     ]);
   }
 
@@ -2347,6 +2067,8 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   void _displayCfi(String cfi, {bool flash = false}) {
     if (cfi.isEmpty) return;
     _layoutAnchor = null;
+    // A re-layout still settling must not bring the old place back.
+    _reanchorTimer?.cancel();
     if (_hasSelection || _menu != null) _clearSelection();
     unawaited(
         EpubReaderBridge.goTo(_epubController, cfi, flash: flash).then((ok) {
@@ -2360,7 +2082,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   // events, which do not reliably arrive from inside its frame on iOS).
   // The web view still gets every touch for text selection and scrolling.
 
-  static const _tapSlop = 12.0;
+  static const _tapSlop = EpubTouchLimits.tapSlop;
 
   void _onPointerDown(PointerDownEvent e) {
     if (_pointer != null) {
@@ -2371,6 +2093,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
     _pointer = e.pointer;
     _pointerDown = e.localPosition;
     _pointerDownAt = DateTime.now();
+    _pointerFirstMoveAt = null;
     _pointerMoved = false;
     _pointerMulti = false;
     _touchDownHadSelection = _hasSelection;
@@ -2379,7 +2102,10 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   void _onPointerMove(PointerMoveEvent e) {
     final down = _pointerDown;
     if (e.pointer != _pointer || down == null) return;
-    if ((e.localPosition - down).distance > _tapSlop) _pointerMoved = true;
+    if (!_pointerMoved && (e.localPosition - down).distance > _tapSlop) {
+      _pointerMoved = true;
+      _pointerFirstMoveAt = DateTime.now();
+    }
   }
 
   void _onPointerCancel(PointerCancelEvent e) {
@@ -2390,12 +2116,12 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
     if (e.pointer != _pointer) return;
     final down = _pointerDown;
     final at = _pointerDownAt;
+    final firstMoveAt = _pointerFirstMoveAt;
     final multi = _pointerMulti;
     _pointer = null;
     final size = _bookViewSize;
     if (down == null ||
         at == null ||
-        multi ||
         size == null ||
         size.isEmpty ||
         !_isEpubReady ||
@@ -2404,45 +2130,51 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       return;
     }
     final hadSelection = _touchDownHadSelection || _hasSelection;
-    final delta = e.localPosition - down;
-    final heldMs = DateTime.now().difference(at).inMilliseconds;
-    final x = (e.localPosition.dx / size.width).clamp(0.0, 1.0);
-    final y = (e.localPosition.dy / size.height).clamp(0.0, 1.0);
-
-    // A quick, stationary touch is a tap. (Touch and hold selects text.)
-    if (!_pointerMoved && delta.distance <= _tapSlop && heldMs < 450) {
-      if (_menu != null && !_menu!.forSelection) {
-        setState(() => _menu = null);
-        return;
-      }
-      // The book clears its own selection on a tap.
-      if (hadSelection) {
-        _verifySelectionSoon();
-        return;
-      }
-      unawaited(_handleTap(x, y));
-      return;
-    }
-
-    // While text is selected, drags belong to the selection handles.
-    if (hadSelection) return;
-
-    // iOS only: a horizontal flick turns the page in paginated mode. On
-    // Android the book page detects swipes itself and asks for the turn
-    // (EpubReaderBridge), so doing it here too would turn two pages.
-    if (Platform.isIOS &&
-        !_isScrollMode &&
-        heldMs < 700 &&
-        delta.dx.abs() >= math.max(40.0, size.width * 0.12) &&
-        delta.dx.abs() > delta.dy.abs() * 1.5) {
-      unawaited(_turnPage(forward: delta.dx < 0));
+    final now = DateTime.now();
+    final outcome = classifyEpubTouch(
+      delta: e.localPosition - down,
+      held: now.difference(at),
+      firstMoveAfter: _pointerMoved
+          ? (firstMoveAt ?? now).difference(at)
+          : null,
+      view: size,
+      paginated: !_isScrollMode,
+      multiTouch: multi,
+      hadSelection: hadSelection,
+    );
+    switch (outcome) {
+      case EpubTouchOutcome.tap:
+        if (_menu != null && !_menu!.forSelection) {
+          setState(() => _menu = null);
+          return;
+        }
+        // The book clears its own selection on a tap.
+        if (hadSelection) {
+          _verifySelectionSoon();
+          return;
+        }
+        final x = (e.localPosition.dx / size.width).clamp(0.0, 1.0);
+        final y = (e.localPosition.dy / size.height).clamp(0.0, 1.0);
+        // Whether the controls were up when the finger lifted: the page
+        // lookup below is async, and a full-screen tap must stay one.
+        unawaited(_handleTap(x, y, controlsVisible: _chromeVisible));
+      case EpubTouchOutcome.turnForward:
+        // The only swipe-to-turn on both platforms: the book page does not
+        // turn on swipes itself (EpubViewer.pageHandlesSwipes is false).
+        unawaited(_turnPage(forward: true));
+      case EpubTouchOutcome.turnBack:
+        unawaited(_turnPage(forward: false));
+      case EpubTouchOutcome.none:
+        break;
     }
   }
 
   /// Tap on the book: open an image, table or figure; the menu (or note)
-  /// of a highlight; follow a link (the book does that); turn the page at
-  /// the left/right edge; or show/hide the reader controls.
-  Future<void> _handleTap(double x, double y) async {
+  /// of a highlight; follow a link (the book does that); otherwise
+  /// [epubTapAction] decides: in full screen the tap only brings the
+  /// controls back; with the controls up the left/right edges turn the page
+  /// and the rest hides them.
+  Future<void> _handleTap(double x, double y, {required bool controlsVisible}) async {
     final generation = _viewerGeneration;
     final target = await EpubReaderBridge.tapAt(_epubController, x, y);
     if (!mounted ||
@@ -2464,10 +2196,9 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         if (target.noteTap) {
           final withNote = [
             for (final hit in target.annotations)
-              if (_annotations[EpubAnnotation.keyFor(hit.type, hit.cfi)]
-                      ?.hasNote ??
+              if (_store[EpubAnnotation.keyFor(hit.type, hit.cfi)]?.hasNote ??
                   false)
-                _annotations[EpubAnnotation.keyFor(hit.type, hit.cfi)]!
+                _store[EpubAnnotation.keyFor(hit.type, hit.cfi)]!
           ];
           if (withNote.isNotEmpty) {
             _editNote(withNote.first);
@@ -2482,23 +2213,32 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
     // Line guide on: a tap outside the reading window moves it to the
     // tapped line (Apple Books-style).
     final height = _bookViewSize?.height ?? 0;
+    var guideMoves = false;
     if (_lineGuide && height > 0) {
       final band = EpubLineGuide.bandRect(
           _guide.value, _guideBandHeight, _bookViewSize!);
-      if (!band.contains(Offset(band.center.dx, y * height))) {
+      guideMoves = !band.contains(Offset(band.center.dx, y * height));
+    }
+    final action = epubTapAction(
+      x: x,
+      paginated: !_isScrollMode,
+      // The pane beside a video always has its controls.
+      controlsVisible: controlsVisible || widget.embedded,
+      guideMoves: guideMoves,
+    );
+    switch (action) {
+      case EpubTapAction.moveGuide:
         if (_guideHint) setState(() => _guideHint = false);
         unawaited(_moveGuideToLine(x, y));
-        return;
-      }
+      case EpubTapAction.turnBack:
+      case EpubTapAction.turnForward:
+        // Controls up, paginated: the outer edges turn the page.
+        if (_menu != null) setState(() => _menu = null);
+        unawaited(_turnPage(forward: action == EpubTapAction.turnForward));
+      case EpubTapAction.toggleControls:
+        setState(() => _menu = null);
+        _toggleChrome();
     }
-    // Paginated: the outer edges turn the page, as in Apple Books.
-    if (!_isScrollMode && (x < 0.12 || x > 0.88)) {
-      if (_menu != null) setState(() => _menu = null);
-      unawaited(_turnPage(forward: x > 0.5));
-      return;
-    }
-    setState(() => _menu = null);
-    _toggleChrome();
   }
 
   /// A table or figure, enlarged on its own (pinch to zoom, scroll), as in
@@ -2584,8 +2324,11 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
     }
     if (forward ? _atEnd : _atStart) {
       unawaited(HapticFeedback.selectionClick());
+      if (forward) widget.sample?.goPastEnd();
       return;
     }
+    _selectedCfi = null;
+    _selectedText = null;
     _turning = true;
     _layoutAnchor = null;
     final generation = _viewerGeneration;
@@ -2596,9 +2339,10 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         _pageTurn == EpubPageTurn.curl && (_curlProgram == null || _isSpread)
             ? EpubPageTurn.slide
             : _pageTurn;
-    final animate =
-        !(MediaQuery.maybeOf(context)?.disableAnimations ?? false) &&
-            !_snapshotsUnavailable;
+    final reduceMotion =
+        MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    if (!reduceMotion && _snapshotsUnavailable) _turnsWithoutStill++;
+    final animate = !reduceMotion && !_snapshotsUnavailable;
     try {
       final current = animate ? await _snapshotBook() : null;
       if (!mounted || generation != _viewerGeneration) {
@@ -2699,15 +2443,26 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   Future<ui.Image?> _snapshotBook() async {
     final webView = _epubController.webViewController;
     if (webView == null || _snapshotsUnavailable) return null;
+    // Android draws the web view in software and encodes the PNG on its UI
+    // thread, which takes longer the more pixels there are. A still at 2x
+    // is plenty for the fraction of a second a turn lasts, and on 2.6x to 4x
+    // screens it has 1.7 to 4 times fewer pixels. iOS is unchanged.
+    double? snapshotWidth;
+    if (Platform.isAndroid) {
+      final dpr = MediaQuery.maybeDevicePixelRatioOf(context) ?? 1;
+      final width = _bookViewSize?.width ?? 0;
+      if (dpr > 2 && width > 0) snapshotWidth = width * 2 / dpr;
+    }
     try {
       final bytes = await webView
           .takeScreenshot(
               // PNG keeps the web view's transparent margins transparent.
-              screenshotConfiguration:
-                  ScreenshotConfiguration(compressFormat: CompressFormat.PNG))
+              screenshotConfiguration: ScreenshotConfiguration(
+                  compressFormat: CompressFormat.PNG,
+                  snapshotWidth: snapshotWidth))
           .timeout(const Duration(milliseconds: 700));
       if (bytes == null || bytes.isEmpty) {
-        _snapshotFailures++;
+        _stillFailed();
         return null;
       }
       final codec = await ui.instantiateImageCodec(bytes);
@@ -2724,14 +2479,19 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       _snapshotFailures = 0;
       return image;
     } on TimeoutException {
-      _snapshotFailures++;
+      _stillFailed();
       debugPrint('[EPUB] page still timed out');
       return null;
     } catch (e) {
-      _snapshotFailures++;
+      _stillFailed();
       debugPrint('[EPUB] page still failed: $e');
       return null;
     }
+  }
+
+  void _stillFailed() {
+    _snapshotFailures++;
+    _turnsWithoutStill = 0;
   }
 
   /// True when the still has a single colour (a capture-protected device
@@ -2761,16 +2521,37 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   String get _immersivePositionText {
     final pages = _pageInfo;
     final parts = <String>[
-      if (pages != null && pages.current != null)
-        'Page ${pages.current} of ${pages.total}'
-      else
-        '${(_readProgress * 100).toInt()}%',
-      if (!_isScrollMode && _sectionPagesLeft != null)
-        _sectionPagesLeft == 0
-            ? 'Last page in chapter'
-            : '${_sectionPagesLeft!} ${_sectionPagesLeft == 1 ? 'page' : 'pages'} left in chapter',
+      pages?.label ?? '${(_readProgress * 100).toInt()}%',
+      if (_chapterPagesLeftText != null) _chapterPagesLeftText!,
     ];
     return parts.join(' · ');
+  }
+
+  String? get _chapterPagesLeftText => _isScrollMode ||
+          _sectionPagesLeft == null
+      ? null
+      : _sectionPagesLeft == 0
+          ? 'Last page in chapter'
+          : '${_sectionPagesLeft!} ${_sectionPagesLeft == 1 ? 'page' : 'pages'} left in chapter';
+
+  /// The page number under the text ("37%" until the book has pages for this
+  /// layout).
+  Widget _buildPageIndicator(bool isDark, Color pageColor) {
+    final label = !_isEpubReady
+        ? ''
+        : _pageInfo?.label ?? '${(_readProgress * 100).toInt()}%';
+    return EpubPageIndicator(
+      label: label,
+      semanticsLabel: [
+        _pageInfo?.label ??
+            '${(_readProgress * 100).toInt()} percent of the book',
+        if (_chapterPagesLeftText != null) _chapterPagesLeftText!,
+      ].join(', '),
+      textSize: _fontSize,
+      color: isDark ? AppColors.darkTextSecondary : AppColors.textSecondary,
+      background: pageColor,
+      onTap: _isEpubReady ? _showGoToDialog : null,
+    );
   }
 
   /// Go to a page (or, before the book's page numbers are ready, to a
@@ -2867,11 +2648,32 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
 
   Widget _buildToolbar(
       bool isDark, Color textColor, Color toolbarColor, bool isTablet) {
+    // Beside a video the toolbar is compact, so the page keeps its room.
+    final compact = widget.embedded;
+    final button = compact ? (isTablet ? 38.0 : 32.0) : (isTablet ? 44.0 : 36.0);
+    final glyph = compact ? (isTablet ? 19.0 : 17.0) : (isTablet ? 22.0 : 18.0);
+    final leading = GestureDetector(
+        // Same as Android's Back: the PopScope above closes the selection
+        // menu first; opened with nothing under it (a link, a notification)
+        // it goes Home instead of throwing.
+        onTap: compact ? widget.onClose : () => AppBack.press(context),
+        behavior: HitTestBehavior.opaque,
+        child: Container(
+            width: button,
+            height: button,
+            decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: isDark ? AppColors.darkSurface : const Color(0xFFF5F5F5)),
+            child: Icon(compact ? Icons.close : AppBackButton.glyph,
+                size: glyph, color: textColor)));
     return SafeArea(
       bottom: false,
       child: Container(
-        padding: EdgeInsets.symmetric(
-            horizontal: isTablet ? 16 : 12, vertical: isTablet ? 12 : 8),
+        padding: compact
+            ? EdgeInsets.symmetric(
+                horizontal: isTablet ? 10 : 8, vertical: isTablet ? 6 : 4)
+            : EdgeInsets.symmetric(
+                horizontal: isTablet ? 16 : 12, vertical: isTablet ? 12 : 8),
         decoration: BoxDecoration(
             color: toolbarColor,
             border: Border(
@@ -2882,35 +2684,31 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                     width: 0.5))),
         child: Column(children: [
           Row(children: [
-            GestureDetector(
-                onTap: () => context.pop(),
-                child: Container(
-                    width: isTablet ? 44 : 36,
-                    height: isTablet ? 44 : 36,
-                    decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: isDark
-                            ? AppColors.darkSurface
-                            : const Color(0xFFF5F5F5)),
-                    child: Icon(Icons.arrow_back,
-                        size: isTablet ? 22 : 18, color: textColor))),
+            compact ? Tooltip(message: 'Close reader', child: leading) : leading,
             SizedBox(width: isTablet ? 12 : 8),
             Expanded(
                 child: Text(widget.title,
                     style: TextStyle(
                         fontFamily: 'SF Pro Display',
                         fontWeight: FontWeight.w600,
-                        fontSize: isTablet ? 18 : 15,
+                        fontSize: compact
+                            ? (isTablet ? 15 : 13.5)
+                            : (isTablet ? 18 : 15),
                         color: textColor),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis)),
+            if (_isSample)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: SampleBadge(dark: isDark),
+              ),
             // Bookmark
             if (widget.documentId != null)
               GestureDetector(
                   onTap: _toggleBookmark,
                   child: Container(
-                      width: isTablet ? 44 : 36,
-                      height: isTablet ? 44 : 36,
+                      width: button,
+                      height: button,
                       margin: EdgeInsets.only(right: isTablet ? 4 : 2),
                       decoration: BoxDecoration(
                           shape: BoxShape.circle,
@@ -2923,7 +2721,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                           _isCurrentLocationBookmarked
                               ? Icons.bookmark
                               : Icons.bookmark_border,
-                          size: isTablet ? 22 : 18,
+                          size: glyph,
                           color: _isCurrentLocationBookmarked
                               ? _readerAccent
                               : textColor))),
@@ -2931,8 +2729,8 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
             GestureDetector(
                 onTap: _toggleReadingMode,
                 child: Container(
-                    width: isTablet ? 44 : 36,
-                    height: isTablet ? 44 : 36,
+                    width: button,
+                    height: button,
                     margin: EdgeInsets.only(right: isTablet ? 4 : 2),
                     decoration: BoxDecoration(
                         shape: BoxShape.circle,
@@ -2943,7 +2741,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                                 : const Color(0xFFF5F5F5))),
                     child: Icon(
                         _isScrollMode ? Icons.view_day : Icons.auto_stories,
-                        size: isTablet ? 22 : 18,
+                        size: glyph,
                         color: _isScrollMode ? _readerAccent : textColor))),
             // Dark mode
             GestureDetector(
@@ -2951,8 +2749,8 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                     ? EpubReadingTheme.light
                     : EpubReadingTheme.dark),
                 child: Container(
-                    width: isTablet ? 44 : 36,
-                    height: isTablet ? 44 : 36,
+                    width: button,
+                    height: button,
                     margin: EdgeInsets.only(right: isTablet ? 4 : 2),
                     decoration: BoxDecoration(
                         shape: BoxShape.circle,
@@ -2963,14 +2761,16 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                                 : const Color(0xFFF5F5F5))),
                     child: Icon(
                         _isDarkMode ? Icons.light_mode : Icons.dark_mode,
-                        size: isTablet ? 22 : 18,
+                        size: glyph,
                         color: _isDarkMode ? _readerAccent : textColor))),
             // Search
             GestureDetector(
-                onTap: () => setState(() => _isSearchOpen = !_isSearchOpen),
+                onTap: widget.embedded
+                    ? _openSearchBar
+                    : () => setState(() => _isSearchOpen = !_isSearchOpen),
                 child: Container(
-                    width: isTablet ? 44 : 36,
-                    height: isTablet ? 44 : 36,
+                    width: button,
+                    height: button,
                     decoration: BoxDecoration(
                         shape: BoxShape.circle,
                         color: _isSearchOpen
@@ -2979,7 +2779,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                                 ? AppColors.darkSurface
                                 : const Color(0xFFF5F5F5))),
                     child: Icon(_isSearchOpen ? Icons.close : Icons.search,
-                        size: isTablet ? 22 : 18,
+                        size: glyph,
                         color: _isSearchOpen ? _readerAccent : textColor))),
           ]),
           if (_isSearchOpen) ...[
@@ -3007,55 +2807,73 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                         borderRadius: BorderRadius.circular(isTablet ? 12 : 8),
                         borderSide: BorderSide.none)),
                 textInputAction: TextInputAction.search,
-                onSubmitted: (value) async {
-                  if (value.trim().isNotEmpty &&
-                      _isEpubReady &&
-                      !_isSearchBusy) {
-                    _isSearchBusy = true;
-                    try {
-                      // A number can be a page to go to (offered first, as
-                      // in Apple Books) as well as text to find.
-                      final asPage = int.tryParse(value.trim());
-                      final pages = _pageInfo;
-                      final page = asPage != null &&
-                              pages != null &&
-                              asPage >= 1 &&
-                              asPage <= pages.total
-                          ? asPage
-                          : null;
-                      final results =
-                          await searchEpubBook(_epubController, value);
-                      if (!mounted) return;
-                      final choice = await showEpubSearchResults(
-                          context, results,
-                          page: page, totalPages: pages?.total, query: value);
-                      if (!mounted || choice == null) return;
-                      FocusManager.instance.primaryFocus?.unfocus();
-                      if (choice.page != null) {
-                        // Let the keyboard close first (it resizes the book).
-                        await Future<void>.delayed(
-                            const Duration(milliseconds: 350));
-                        if (mounted) await _jumpToPage(choice.page!);
-                      } else if (choice.cfi != null) {
-                        await Future<void>.delayed(
-                            const Duration(milliseconds: 350));
-                        if (mounted) _displayCfi(choice.cfi!, flash: true);
-                      }
-                    } catch (e) {
-                      if (mounted) {
-                        showAppDialog(context,
-                            message:
-                                'Search could not finish. Please try again.');
-                      }
-                    } finally {
-                      _isSearchBusy = false;
-                    }
-                  }
-                }),
+                onSubmitted: _runSearch),
           ],
         ]),
       ),
     );
+  }
+
+  /// Searches the book for [value] (a number is also offered as a page to
+  /// go to), shows the results and goes to the one picked.
+  Future<void> _runSearch(String value) async {
+    if (value.trim().isNotEmpty &&
+        _isEpubReady &&
+        !_isSearchBusy) {
+      _isSearchBusy = true;
+      try {
+        // A number can be a page to go to (offered first, as
+        // in Apple Books) as well as text to find.
+        final asPage = int.tryParse(value.trim());
+        final pages = _pageInfo;
+        final page = asPage != null &&
+                pages != null &&
+                asPage >= 1 &&
+                asPage <= pages.total
+            ? asPage
+            : null;
+        final results =
+            await searchEpubBook(_epubController, value);
+        if (!mounted) return;
+        final choice = await showEpubSearchResults(
+            context, results,
+            page: page, totalPages: pages?.total, query: value);
+        if (!mounted || choice == null) return;
+        FocusManager.instance.primaryFocus?.unfocus();
+        if (choice.page != null) {
+          // Let the keyboard close first (it resizes the book).
+          await Future<void>.delayed(
+              const Duration(milliseconds: 350));
+          if (mounted) await _jumpToPage(choice.page!);
+        } else if (choice.cfi != null) {
+          await Future<void>.delayed(
+              const Duration(milliseconds: 350));
+          if (mounted) _displayCfi(choice.cfi!, flash: true);
+        }
+      } catch (e) {
+        if (mounted) {
+          showAppDialog(context,
+              message:
+                  'Search could not finish. Please try again.');
+        }
+      } finally {
+        _isSearchBusy = false;
+      }
+    }
+  }
+
+  /// Beside a video: the search field opens above the keyboard (see
+  /// showEpubSearchBar), so the pane keeps its size while typing.
+  Future<void> _openSearchBar() async {
+    final value = await showEpubSearchBar(context,
+        dark: readingThemeIsDark(_readingTheme,
+            Provider.of<ThemeProvider>(context, listen: false).isDarkMode),
+        accent: _readerAccent,
+        hint: _pageInfo != null
+            ? 'Search the book or enter a page number'
+            : 'Search in book...');
+    if (!mounted || value == null) return;
+    await _runSearch(value);
   }
 
   Widget _buildBottomActionBar(bool isDark, bool isTablet) {
@@ -3072,44 +2890,50 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                   width: 0.5))),
       child: SafeArea(
           top: false,
-          child:
-              Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
-            _bottomAction(
-                Icons.border_color,
-                'Highlight',
-                const Color(0xFFFFEB3B),
-                () => _annotateSelection(type: 'highlight'),
-                isDark,
-                isTablet),
-            _bottomAction(
-                Icons.format_underlined,
-                'Underline',
-                isDark ? const Color(0xFF8ABFFF) : const Color(0xFF1565C0),
-                () => _annotateSelection(type: 'underline'),
-                isDark,
-                isTablet),
-            _bottomAction(
-                Icons.sticky_note_2_outlined,
-                'Notes',
-                isDark ? const Color(0xFF81D894) : const Color(0xFF43A047),
-                _showNotesPanel,
-                isDark,
-                isTablet),
-            // Undo — always visible, as in the PDF reader: red with a count
-            // when something can be undone, muted otherwise.
-            _bottomAction(
-                Icons.undo,
-                _undoStack.isEmpty ? 'Undo' : 'Undo (${_undoStack.length})',
-                _undoStack.isEmpty
-                    ? (isDark ? AppColors.darkTextSecondary : Colors.grey)
-                    : AppColors.error,
-                _undoStack.isEmpty ? () {} : () => _undoLast(),
-                isDark,
-                isTablet),
-            _bottomAction(Icons.text_fields, 'Text', _readerAccent,
-                _showAppearanceSettings, isDark, isTablet),
-            _bottomAction(Icons.menu_book_outlined, 'Contents', _readerAccent,
-                _showNavigation, isDark, isTablet),
+          // An equal share each, smaller only where they do not fit (narrow
+          // phones), as in the PDF reader.
+          child: Row(children: [
+            for (final action in <Widget>[
+              _bottomAction(
+                  Icons.border_color,
+                  'Highlight',
+                  const Color(0xFFFFEB3B),
+                  () => _annotateSelection(type: 'highlight'),
+                  isDark,
+                  isTablet),
+              _bottomAction(
+                  Icons.format_underlined,
+                  'Underline',
+                  isDark ? const Color(0xFF8ABFFF) : const Color(0xFF1565C0),
+                  () => _annotateSelection(type: 'underline'),
+                  isDark,
+                  isTablet),
+              _bottomAction(
+                  Icons.sticky_note_2_outlined,
+                  'Notes',
+                  isDark ? const Color(0xFF81D894) : const Color(0xFF43A047),
+                  _showNotesPanel,
+                  isDark,
+                  isTablet),
+              // Undo — always visible, as in the PDF reader: red with a count
+              // when something can be undone, muted otherwise.
+              _bottomAction(
+                  Icons.undo,
+                  _undoStack.isEmpty ? 'Undo' : 'Undo (${_undoStack.length})',
+                  _undoStack.isEmpty
+                      ? (isDark ? AppColors.darkTextSecondary : Colors.grey)
+                      : AppColors.error,
+                  _undoStack.isEmpty ? () {} : _undoLast,
+                  isDark,
+                  isTablet),
+              _bottomAction(Icons.text_fields, 'Text', _readerAccent,
+                  _showAppearanceSettings, isDark, isTablet),
+              _bottomAction(Icons.menu_book_outlined, 'Contents', _readerAccent,
+                  _showNavigation, isDark, isTablet),
+            ])
+              Expanded(
+                  child: Center(
+                      child: FittedBox(fit: BoxFit.scaleDown, child: action))),
           ])),
     );
   }
@@ -3157,6 +2981,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         _resumeCfi = _currentCfi ?? _resumeCfi;
         _viewerGeneration++;
         _isEpubReady = false;
+        _helpersReady = false;
         _chaptersReady = false;
         _pageDisplayed = false;
       }
@@ -3164,13 +2989,6 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
     if (_localPath != null) _startReaderTimeout(_localPath!);
     SharedPreferences.getInstance()
         .then((prefs) => prefs.setBool('epub_scroll_mode', scroll));
-  }
-
-  /// Puts the already-loaded highlights/underlines onto a freshly loaded book.
-  void _reapplyAnnotations() {
-    for (final a in _annotations.values) {
-      _drawAnnotation(a);
-    }
   }
 
   Widget _buildEpubViewer(bool isDark, Color pageColor) {
@@ -3206,10 +3024,18 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                 // Android scroll mode: no snap. The package turns snap into
                 // disableVerticalScroll on the web view, so the book could not be
                 // scrolled at all in scroll mode on Android.
+                // Android paginated: snap only keeps the web view from
+                // scrolling up and down; the page itself never turns on a
+                // swipe (pageHandlesSwipes below).
                 snap: !Platform.isIOS && !_isScrollMode,
                 useSnapAnimationAndroid: false,
                 theme: _currentReadingTheme(),
                 allowScriptedContent: false),
+            // Swipes are recognised by the reader (classifyEpubTouch) on both
+            // platforms. Android's in-page swipe detector is switched off: it
+            // silently dropped swipes whenever the page's selection flags were
+            // set, and with it on one swipe could turn two pages.
+            pageHandlesSwipes: false,
             // The reader shows its own selection menu (EpubAnnotationMenu).
             // flutter_inappwebview's native custom menu items are not used:
             // on iOS they are kept on the web view class by memory address
@@ -3276,6 +3102,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
             },
             onTextSelected: (sel) {
               if (generation != _viewerGeneration) return;
+              _staleSelectionTimer?.cancel();
               _selectedCfi = sel.selectionCfi;
               _selectedText = sel.selectedText;
               _hasSelection = true;
@@ -3283,6 +3110,11 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
             onSelection: (text, cfi, rect, viewRect) {
               if (!mounted || generation != _viewerGeneration) return;
               if (cfi.isEmpty || _imageFocused) return;
+              // The menu acts on the selection it is shown for.
+              _staleSelectionTimer?.cancel();
+              _selectedCfi = cfi;
+              _selectedText = text;
+              _hasSelection = true;
               setState(() => _menu = _ReaderMenu(rect, const []));
             },
             onSelectionChanging: () {
@@ -3291,7 +3123,9 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
               }
             },
             onDeselection: () {
+              if (generation != _viewerGeneration) return;
               _hasSelection = false;
+              _forgetSelectionSoon();
               if (mounted && (_menu?.forSelection ?? false)) {
                 setState(() => _menu = null);
               }
@@ -3315,20 +3149,24 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
               ]),
             ),
           ),
-        // iOS paginated mode: visible previous/next buttons. Swipe-to-turn goes
-        // through the web view's touch events, which are not reliable on iOS;
-        // these turn the page through the book's own prev()/next() so turning
-        // pages always works.
-        if (Platform.isIOS && !_isScrollMode && _isEpubReady) ...[
+        // Paginated mode, Android and iOS: visible previous/next buttons, so
+        // turning pages never depends on a gesture being recognised. They go
+        // through _turnPage like swipes and edge taps (one turn per tap: the
+        // button takes the touch, so the book under it never sees an edge
+        // tap). They fade after a few seconds and stay tappable while the
+        // controls are up; in full screen they are gone, so a tap there
+        // brings the controls back (EpubPageArrow).
+        if (!_isScrollMode && _isEpubReady) ...[
           Positioned(
             left: 4,
             top: 0,
             bottom: 0,
             child: Center(
-                child: _pageTurnButton(
-                    icon: Icons.chevron_left,
+                child: EpubPageArrow(
+                    forward: false,
+                    shown: _chromeVisible,
+                    dim: _pageButtonsDim,
                     isDark: isDark,
-                    tooltip: 'Previous page',
                     onTap: (at) => _onPageTurnButton(false, at))),
           ),
           Positioned(
@@ -3336,10 +3174,11 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
             top: 0,
             bottom: 0,
             child: Center(
-                child: _pageTurnButton(
-                    icon: Icons.chevron_right,
+                child: EpubPageArrow(
+                    forward: true,
+                    shown: _chromeVisible,
+                    dim: _pageButtonsDim,
                     isDark: isDark,
-                    tooltip: 'Next page',
                     onTap: (at) => _onPageTurnButton(true, at))),
           ),
         ],
@@ -3461,6 +3300,13 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         if (mounted && _menu != null) _clearSelection();
       });
     }
+    _keepPlace();
+  }
+
+  /// The text is being laid out anew (view size, text size, font, spacing):
+  /// once it has settled, show the place the reader was at again. That also
+  /// brings the page number up to date.
+  void _keepPlace() {
     _layoutAnchor ??= _currentCfi;
     _lastResizeAt = DateTime.now();
     _reanchorTimer?.cancel();
@@ -3486,8 +3332,17 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   /// screens) is dropped so the page fits the view and cannot be dragged.
   /// In flip (paginated) mode finger drags must not scroll the page strip,
   /// so it never rests between two pages; next()/prev() still turn pages.
+  ///
+  /// Android, paginated mode only: the same fixes. The page's own swipe
+  /// detector used to cancel every finger move; it is off now (the reader
+  /// recognises swipes), so the 800pt body must not leave anything to drag.
+  /// Android scroll mode is left as it was.
   Future<void> _applyBookLayoutFixes() async {
     final isIOS = Platform.isIOS;
+    final fixPage = isIOS || !_isScrollMode;
+    final bodyRule = isIOS
+        ? 'body{min-height:0 !important;}'
+        : 'html.pgme-paginated body{min-height:0 !important;}';
     try {
       final result = await _epubController.webViewController
           ?.evaluateJavascript(source: '''
@@ -3495,11 +3350,11 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
           var viewer = document.getElementById('viewer');
           var stuckHeight = viewer ? viewer.style.height : '';
           if (viewer) viewer.style.height = '';
-          if ($isIOS) {
+          if ($fixPage) {
             if (!document.getElementById('pgme-reader-fixes')) {
               var st = document.createElement('style');
               st.id = 'pgme-reader-fixes';
-              st.textContent = 'body{min-height:0 !important;}' +
+              st.textContent = '$bodyRule' +
                 'html.pgme-paginated .epub-container' +
                 '{overflow:hidden !important;-webkit-overflow-scrolling:auto !important;}';
               document.head.appendChild(st);
@@ -3520,10 +3375,19 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   /// A page-turn button was tapped at [at] (global position). Note dots
   /// sit in the right margin, where the button is: a tap right on a dot
   /// opens that note; any other tap turns the page.
+  void _wakePageButtons() {
+    _pageButtonsTimer?.cancel();
+    if (_pageButtonsDim && mounted) setState(() => _pageButtonsDim = false);
+    _pageButtonsTimer = Timer(const Duration(seconds: 3), () {
+      if (mounted) setState(() => _pageButtonsDim = true);
+    });
+  }
+
   Future<void> _onPageTurnButton(bool forward, Offset? at) async {
+    _wakePageButtons();
     final box = _bookKey.currentContext?.findRenderObject() as RenderBox?;
     final size = _bookViewSize;
-    final hasNotes = _annotations.values.any((a) => a.hasNote);
+    final hasNotes = _store.marks.any((a) => a.hasNote);
     if (at != null &&
         hasNotes &&
         box != null &&
@@ -3541,10 +3405,9 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       if (target.kind == 'annotation' && target.noteTap) {
         final withNote = [
           for (final hit in target.annotations)
-            if (_annotations[EpubAnnotation.keyFor(hit.type, hit.cfi)]
-                    ?.hasNote ??
+            if (_store[EpubAnnotation.keyFor(hit.type, hit.cfi)]?.hasNote ??
                 false)
-              _annotations[EpubAnnotation.keyFor(hit.type, hit.cfi)]!
+              _store[EpubAnnotation.keyFor(hit.type, hit.cfi)]!
         ];
         if (withNote.isNotEmpty) {
           _editNote(withNote.first);
@@ -3553,32 +3416,6 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       }
     }
     unawaited(_turnPage(forward: forward));
-  }
-
-  Widget _pageTurnButton({
-    required IconData icon,
-    required bool isDark,
-    required String tooltip,
-    required ValueChanged<Offset?> onTap,
-  }) {
-    Offset? at;
-    return Material(
-      color: (isDark ? Colors.white : Colors.black).withValues(alpha: 0.08),
-      shape: const StadiumBorder(),
-      child: InkWell(
-        customBorder: const StadiumBorder(),
-        onTapDown: (details) => at = details.globalPosition,
-        onTap: () => onTap(at),
-        child: Tooltip(
-          message: tooltip,
-          child: SizedBox(
-              width: 36,
-              height: 56,
-              child: Icon(icon,
-                  size: 26, color: isDark ? Colors.white70 : Colors.black54)),
-        ),
-      ),
-    );
   }
 
   Widget _buildLoading(bool isTablet) {
@@ -3595,30 +3432,43 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   }
 
   Widget _buildError(Color textColor, bool isTablet) {
+    // Scrolls rather than overflows in a short pane beside a video.
     return Center(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-      Icon(Icons.error_outline, size: isTablet ? 64 : 48, color: Colors.grey),
+        child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+      Icon(Icons.error_outline,
+          size: widget.embedded ? 40 : (isTablet ? 64 : 48),
+          color: Colors.grey),
       SizedBox(height: isTablet ? 21 : 16),
       Text(_error!,
-          style: TextStyle(fontSize: isTablet ? 20 : 16, color: textColor)),
+          textAlign: TextAlign.center,
+          style: TextStyle(
+              fontSize: widget.embedded ? 15 : (isTablet ? 20 : 16),
+              color: textColor)),
       SizedBox(height: isTablet ? 21 : 16),
       ElevatedButton(
           onPressed: () {
+            if (_isSample && widget.sample!.onRetry != null) {
+              widget.sample!.onRetry!();
+              return;
+            }
             setState(() {
               _error = null;
               _isLoading = true;
               _downloadProgress = 0;
               _isEpubReady = false;
+              _helpersReady = false;
+              // The notes stay in the store (unsaved ones too) and are
+              // loaded again with the book.
               _dataLoaded = false;
-              _annotations.clear();
-              _standaloneNotes.clear();
               _bookmarkCfis.clear();
               _menu = null;
             });
             _loadEpub();
           },
           child: const Text('Retry')),
-    ]));
+    ])));
   }
 }
 
@@ -3648,27 +3498,6 @@ class _BookmarkRibbonPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _BookmarkRibbonPainter old) =>
       old.color != color;
-}
-
-/// One row of the Notes & Highlights panel: a highlight/underline or a
-/// note, with where it is in the book.
-class _NotesItem {
-  const _NotesItem({
-    this.annotation,
-    this.noteId,
-    this.note = '',
-    this.cfi,
-    this.chapter = '',
-    this.page,
-    required this.order,
-  });
-  final EpubAnnotation? annotation;
-  final String? noteId;
-  final String note;
-  final String? cfi;
-  final String chapter;
-  final int? page;
-  final int order;
 }
 
 class _GoToLocationDialog extends StatefulWidget {

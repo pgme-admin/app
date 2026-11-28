@@ -1,11 +1,11 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
+import 'package:pgme/core/widgets/tappable.dart';
 
 class RefundPolicyScreen extends StatelessWidget {
   const RefundPolicyScreen({super.key});
@@ -146,7 +146,6 @@ class RefundPolicyScreen extends StatelessWidget {
     final textColor = isDark ? AppColors.darkTextPrimary : const Color(0xFF000000);
     final secondaryTextColor = isDark ? AppColors.darkTextSecondary : const Color(0xFF000000).withValues(alpha: 0.7);
     final cardBgColor = isDark ? AppColors.darkCardBackground : Colors.white;
-    final backButtonBgColor = isDark ? AppColors.darkBackground : const Color(0xFFF5F7FA);
 
     final hPadding = isTablet ? ResponsiveHelper.horizontalPadding(context) : 16.0;
     final sections = _getSections();
@@ -171,24 +170,7 @@ class RefundPolicyScreen extends StatelessWidget {
             ),
             child: Row(
               children: [
-                GestureDetector(
-                  onTap: () => context.pop(),
-                  child: Container(
-                    width: isTablet ? 54 : 44,
-                    height: isTablet ? 54 : 44,
-                    decoration: BoxDecoration(
-                      color: backButtonBgColor,
-                      borderRadius: BorderRadius.circular(isTablet ? 16 : 12),
-                    ),
-                    child: Center(
-                      child: Icon(
-                        Icons.arrow_back_ios_new,
-                        size: isTablet ? 22 : 18,
-                        color: textColor,
-                      ),
-                    ),
-                  ),
-                ),
+                AppBackButton(color: textColor, height: isTablet ? 54 : 44),
                 SizedBox(width: isTablet ? 20 : 16),
                 Expanded(
                   child: Text(

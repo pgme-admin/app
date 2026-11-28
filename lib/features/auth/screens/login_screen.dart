@@ -38,6 +38,9 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   Future<void> _sendOTP() async {
+    // The keyboard's Done key calls this too, so the disabled button alone
+    // does not stop a second OTP request while the first is on its way.
+    if (_isLoading) return;
     if (!_agreedToTerms) {
       showAppDialog(context, message: 'Please agree to the Terms and Conditions to continue');
       return;
@@ -491,8 +494,12 @@ class _LoginScreenState extends State<LoginScreen> {
 
           SizedBox(height: isTablet ? 20.0 : 16.0),
 
-          // Terms and Conditions checkbox
-          GestureDetector(
+          // Terms and Conditions checkbox. Screen readers hear it as a
+          // checkbox with its state.
+          Semantics(
+            checked: _agreedToTerms,
+            child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
             onTap: () => setState(() => _agreedToTerms = !_agreedToTerms),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.center,
@@ -555,6 +562,7 @@ class _LoginScreenState extends State<LoginScreen> {
               ],
             ),
           ),
+          ),
 
           SizedBox(height: inputButtonGap),
 
@@ -582,15 +590,24 @@ class _LoginScreenState extends State<LoginScreen> {
                         valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
                       ),
                     )
-                  : Text(
-                      'Continue with Mobile Number',
-                      style: TextStyle(
-                        fontFamily: 'Poppins',
-                        fontSize: buttonFontSize,
-                        fontWeight: FontWeight.w600,
-                        height: 1.0,
-                        letterSpacing: 0.08,
-                        color: Colors.white,
+                  // One line that shrinks a little on a narrow phone with
+                  // large system text instead of wrapping in the button.
+                  : Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          'Continue with Mobile Number',
+                          maxLines: 1,
+                          style: TextStyle(
+                            fontFamily: 'Poppins',
+                            fontSize: buttonFontSize,
+                            fontWeight: FontWeight.w600,
+                            height: 1.0,
+                            letterSpacing: 0.08,
+                            color: Colors.white,
+                          ),
+                        ),
                       ),
                     ),
             ),

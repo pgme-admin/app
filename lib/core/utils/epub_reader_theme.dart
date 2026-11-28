@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_epub_viewer/flutter_epub_viewer.dart';
+import 'package:pgme/core/theme/app_theme.dart';
 
 enum EpubReadingTheme { followApp, light, warm, dark }
 
@@ -36,6 +37,76 @@ EpubPageTurn pageTurnFromName(String? name) => EpubPageTurn.values.firstWhere(
 bool readingThemeIsDark(EpubReadingTheme theme, bool appIsDark) =>
     theme == EpubReadingTheme.dark ||
     (theme == EpubReadingTheme.followApp && appIsDark);
+
+/// Highlight colours offered in the reader (names match the backend's
+/// allowed values).
+const epubHighlightColors = <String, Color>{
+  'yellow': Color(0xFFFFD84D),
+  'green': Color(0xFF7ED58C),
+  'blue': Color(0xFF7DB8FF),
+  'pink': Color(0xFFFF93BE),
+};
+
+/// The colour behind highlighted text in the notes list: the colour the mark
+/// has on the page (see EpubReaderBridge's setDark), so the list and the
+/// page match in light and dark.
+Color epubHighlightFill(String name, {required bool dark}) {
+  const light = {
+    'yellow': Color(0x80FFE45C),
+    'green': Color(0x809BE3A6),
+    'blue': Color(0x809CCBFF),
+    'pink': Color(0x80FFA9CB),
+  };
+  const night = {
+    'yellow': Color(0x8CC9A227),
+    'green': Color(0x8C3F9E5A),
+    'blue': Color(0x8C3F7FC7),
+    'pink': Color(0x8CC2527E),
+  };
+  final colors = dark ? night : light;
+  return colors[name] ?? colors['yellow']!;
+}
+
+/// The reader's sheets (notes panel, note editor), light and dark.
+class EpubSheetColors {
+  const EpubSheetColors._({
+    required this.background,
+    required this.text,
+    required this.muted,
+    required this.divider,
+    required this.field,
+    required this.handle,
+  });
+
+  factory EpubSheetColors.of({required bool dark}) => dark
+      ? const EpubSheetColors._(
+          background: AppColors.darkCardBackground,
+          text: AppColors.darkTextPrimary,
+          muted: AppColors.darkTextSecondary,
+          divider: AppColors.darkDivider,
+          field: AppColors.darkSurface,
+          handle: Colors.white24,
+        )
+      : const EpubSheetColors._(
+          background: Colors.white,
+          text: Color(0xFF1C1C1E),
+          muted: Color(0xFF6B6B70),
+          divider: Color(0xFFEDEDF0),
+          field: Color(0xFFF6F6F8),
+          handle: Colors.black12,
+        );
+
+  final Color background;
+  final Color text;
+  final Color muted;
+  final Color divider;
+  final Color field;
+  final Color handle;
+}
+
+/// The colour of underlines on the page.
+Color epubUnderlineInk({required bool dark}) =>
+    dark ? const Color(0xFF8ABFFF) : const Color(0xFF1565C0);
 
 /// The colour of the reading page. The book page itself is transparent, so
 /// this is the colour seen behind the text; everything drawn in its place

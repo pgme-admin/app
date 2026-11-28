@@ -6,12 +6,17 @@ import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:pgme/core/constants/api_constants.dart';
 import 'package:pgme/core/models/auth_response_model.dart';
+import 'package:pgme/core/models/device_limit.dart';
 import 'package:pgme/core/services/api_service.dart';
 import 'package:pgme/core/services/storage_service.dart';
 
 class AuthService {
   final ApiService _apiService = ApiService();
   final StorageService _storageService = StorageService();
+
+  /// Names of the devices the server signed out to make room for this sign-in
+  /// (device limit set to "sign out the oldest"), from the last sign-in.
+  List<String> lastSignedOutDevices = const [];
 
   /// Verify MSG91 token with backend and get JWT tokens
   Future<AuthResponseModel> verifyMSG91Token(
@@ -44,18 +49,7 @@ class AuthService {
       final responseData = _parseResponseData(response.data);
 
       if (response.statusCode == 200 && responseData['success'] == true) {
-        final authData = AuthResponseModel.fromJson(responseData['data'] as Map<String, dynamic>);
-
-        // Store tokens in secure storage
-        await _storageService.saveAuthTokens(
-          accessToken: authData.accessToken,
-          refreshToken: authData.refreshToken,
-          sessionId: authData.sessionId,
-          userId: authData.user.userId,
-          onboardingCompleted: authData.user.onboardingCompleted,
-        );
-
-        return authData;
+        return await _saveSignIn(responseData['data'] as Map<String, dynamic>);
       } else {
         throw Exception(responseData['message'] ?? 'Authentication failed');
       }
@@ -65,12 +59,85 @@ class AuthService {
       debugPrint('Message: ${e.message}');
       debugPrint('Response status: ${e.response?.statusCode}');
       debugPrint('Response data: ${e.response?.data}');
+      // At the device limit: the server lists the devices and gives a
+      // one-time ticket, so the student can continue without a new OTP.
+      final limit = e.response?.statusCode == 409
+          ? DeviceLimitException.fromResponse(e.response?.data)
+          : null;
+      if (limit != null) throw limit;
       throw Exception(_apiService.getErrorMessage(e));
     } catch (e) {
       debugPrint('=== General exception in verifyMSG91Token ===');
       debugPrint('Error: $e');
       debugPrint('Error type: ${e.runtimeType}');
       throw Exception('Authentication failed: ${e.toString()}');
+    }
+  }
+
+  /// Store a successful sign-in answer and return it.
+  Future<AuthResponseModel> _saveSignIn(Map<String, dynamic> data) async {
+    final authData = AuthResponseModel.fromJson(data);
+
+    // Store tokens in secure storage
+    await _storageService.saveAuthTokens(
+      accessToken: authData.accessToken,
+      refreshToken: authData.refreshToken,
+      sessionId: authData.sessionId,
+      userId: authData.user.userId,
+      onboardingCompleted: authData.user.onboardingCompleted,
+    );
+
+    final signedOut = data['signed_out_devices'];
+    lastSignedOutDevices = signedOut is List
+        ? signedOut
+            .map(DeviceLimitDevice.fromJson)
+            .whereType<DeviceLimitDevice>()
+            .map((d) => d.deviceName)
+            .toList()
+        : const [];
+
+    return authData;
+  }
+
+  /// Finish a sign-in refused at the device limit: sign out the chosen
+  /// devices and sign this one in, with the ticket from the refusal (no new
+  /// OTP). Throws [DeviceLimitException] when there is still no room and
+  /// [DeviceLimitTicketExpiredException] when the ticket is no longer valid.
+  Future<AuthResponseModel> resolveDeviceLimit(
+    String resolveToken,
+    List<String> signOutSessionIds,
+  ) async {
+    // A bare client: no stored token, no session interceptor (this is a
+    // sign-in, not a signed-in request).
+    final dio = Dio(BaseOptions(
+      baseUrl: ApiConstants.baseUrl,
+      connectTimeout: const Duration(milliseconds: ApiConstants.connectTimeout),
+      receiveTimeout: const Duration(milliseconds: ApiConstants.receiveTimeout),
+      headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+    ));
+    try {
+      final response = await dio.post(
+        ApiConstants.resolveDeviceLimit,
+        data: {
+          'resolve_token': resolveToken,
+          'sign_out_session_ids': signOutSessionIds,
+        },
+      );
+      final responseData = _parseResponseData(response.data);
+      if (response.statusCode == 200 && responseData['success'] == true) {
+        return await _saveSignIn(responseData['data'] as Map<String, dynamic>);
+      }
+      throw Exception(responseData['message'] ?? 'Authentication failed');
+    } on DioException catch (e) {
+      final status = e.response?.statusCode;
+      if (status == 409) {
+        final limit = DeviceLimitException.fromResponse(e.response?.data);
+        if (limit != null) throw limit;
+      }
+      if (status == 401) {
+        throw DeviceLimitTicketExpiredException();
+      }
+      throw Exception(_apiService.getErrorMessage(e));
     }
   }
 

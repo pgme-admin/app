@@ -14,6 +14,7 @@ import 'package:pgme/core/models/module_model.dart';
 import 'package:pgme/core/widgets/shimmer_widgets.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
+import 'package:pgme/core/widgets/tappable.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 
 class LectureVideoScreen extends StatefulWidget {
@@ -144,14 +145,6 @@ class _LectureVideoScreenState extends State<LectureVideoScreen> with TickerProv
     // If failed again, the onDownloadFailed callback will show retry dialog
   }
 
-  void _handleBack() {
-    if (context.canPop()) {
-      context.pop();
-    } else {
-      context.go('/home');
-    }
-  }
-
   Future<void> _loadData() async {
     setState(() {
       _isLoading = true;
@@ -218,7 +211,6 @@ class _LectureVideoScreenState extends State<LectureVideoScreen> with TickerProv
 
     // Responsive sizes
     final hPadding = isTablet ? 24.0 : 16.0;
-    final headerIconSize = isTablet ? 30.0 : 24.0;
     final titleFontSize = isTablet ? 24.0 : 20.0;
     final videoTitleSize = isTablet ? 22.0 : 18.0;
     final descFontSize = isTablet ? 17.0 : 14.0;
@@ -247,18 +239,7 @@ class _LectureVideoScreenState extends State<LectureVideoScreen> with TickerProv
                     padding: EdgeInsets.only(top: topPadding + (isTablet ? 16 : 12), left: hPadding, right: hPadding),
                     child: Row(
                       children: [
-                        GestureDetector(
-                          onTap: _handleBack,
-                          child: SizedBox(
-                            width: headerIconSize,
-                            height: headerIconSize,
-                            child: Icon(
-                              Icons.arrow_back,
-                              size: headerIconSize,
-                              color: textColor,
-                            ),
-                          ),
-                        ),
+                        AppBackButton(color: textColor),
                         SizedBox(width: isTablet ? 16 : 12),
                         Expanded(
                           child: Text(

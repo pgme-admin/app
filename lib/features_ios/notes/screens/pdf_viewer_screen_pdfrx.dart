@@ -1568,7 +1568,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                       decoration: BoxDecoration(
                         color: AppColors.primaryBlue.withValues(alpha: 0.06),
                         borderRadius: BorderRadius.circular(10),
-                        border: Border(
+                        border: const Border(
                             left: BorderSide(
                                 color: AppColors.primaryBlue, width: 3)),
                       ),
@@ -2869,11 +2869,11 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
       ScaffoldMessenger.of(context)
         ..clearSnackBars()
         ..showSnackBar(
-          SnackBar(
-            content: const Text('Select text first by long-pressing on it'),
-            duration: const Duration(seconds: 2),
+          const SnackBar(
+            content: Text('Select text first by long-pressing on it'),
+            duration: Duration(seconds: 2),
             behavior: SnackBarBehavior.floating,
-            margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            margin: EdgeInsets.fromLTRB(16, 0, 16, 8),
           ),
         );
       return;

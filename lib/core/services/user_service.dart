@@ -21,6 +21,12 @@ class UserService {
         throw Exception(response.data['message'] ?? 'Failed to fetch profile');
       }
     } on DioException catch (e) {
+      // Keep "couldn't reach the server" distinguishable from "the server
+      // said no": the splash signs the user out only for the latter.
+      final status = e.response?.statusCode;
+      if (isNetworkFailure(e) || (status != null && status >= 500)) {
+        throw ServerUnreachableException(_apiService.getErrorMessage(e));
+      }
       throw Exception(_apiService.getErrorMessage(e));
     } catch (e) {
       throw Exception('Failed to fetch profile: ${e.toString()}');

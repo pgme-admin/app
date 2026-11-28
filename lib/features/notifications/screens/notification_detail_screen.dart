@@ -6,6 +6,7 @@ import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/models/notification_model.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
 
 String _formatTimeAgo(DateTime dateTime) {
   final now = DateTime.now();
@@ -69,10 +70,7 @@ class NotificationDetailScreen extends StatelessWidget {
       appBar: AppBar(
         backgroundColor: backgroundColor,
         elevation: 0,
-        leading: IconButton(
-          icon: Icon(Icons.arrow_back, color: textColor),
-          onPressed: () => context.pop(),
-        ),
+        leading: AppBackButton(color: textColor),
         title: Text(
           'Notification',
           style: TextStyle(

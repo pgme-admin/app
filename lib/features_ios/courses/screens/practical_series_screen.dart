@@ -13,6 +13,7 @@ import 'package:pgme/features_ios/home/providers/dashboard_provider.dart';
 import 'package:pgme/core_ios/widgets/shimmer_widgets.dart';
 import 'package:pgme/core/widgets/live_label.dart';
 import 'package:pgme/core_ios/utils/responsive_helper.dart';
+import 'package:pgme/features_ios/purchase/widgets/purchase_states.dart';
 import 'package:flutter_widget_from_html_core/flutter_widget_from_html_core.dart';
 
 class PracticalSeriesScreen extends StatefulWidget {
@@ -43,6 +44,11 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
   // null = package details view, 'videos' = series list, 'sessions' = live sessions list
   String? _contentMode;
 
+  /// Set when this screen sends the student to the web store. The shared
+  /// "awaiting purchase" flag is consumed by the home shell first, so this
+  /// screen remembers on its own and reloads (unlocks) when they come back.
+  bool _sentToWebStore = false;
+
   @override
   void initState() {
     super.initState();
@@ -60,7 +66,8 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
     if (state == AppLifecycleState.resumed &&
-        WebStoreLauncher.awaitingExternalPurchase) {
+        (_sentToWebStore || WebStoreLauncher.awaitingExternalPurchase)) {
+      _sentToWebStore = false;
       WebStoreLauncher.clearAwaitingPurchase();
       _loadData();
     }
@@ -83,20 +90,31 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
           upcomingOnly: true,
           limit: 20,
         ),
+        // Always fresh: this runs on open, on pull-to-refresh and on return
+        // from the web store, and ownership may have changed since.
         _dashboardService.getPackages(
           subjectId: primarySubjectId,
           packageType: 'Practical',
+          forceRefresh: true,
         ),
       ]);
 
       final sessions = results[0] as List<LiveSessionModel>;
       final packages = results[1] as List<PackageModel>;
+      final selectedId = _selectedPackage?.packageId;
 
       setState(() {
         _liveSessions = sessions;
         _packages = packages;
         _isLoading = false;
       });
+
+      // Re-check the package the student is inside, so its lock state
+      // follows a purchase, a refund or a reset straight away.
+      if (selectedId != null && mounted) {
+        final fresh = packages.where((p) => p.packageId == selectedId).firstOrNull;
+        if (fresh != null) await _selectPackage(fresh);
+      }
     } catch (e) {
       setState(() {
         _error = e.toString();
@@ -116,14 +134,14 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
       final result = await _dashboardService.getPackageSeries(package.packageId);
       setState(() {
         _series = result.series;
-        // Update purchase status from fresh backend check
-        if (result.isPurchased && !package.isPurchased) {
-          _selectedPackage = package.copyWith(isPurchased: true);
-        }
-        // Update revoked status from fresh backend check
-        if (result.accessRevoked != package.accessRevoked) {
-          _selectedPackage = (_selectedPackage ?? package).copyWith(accessRevoked: result.accessRevoked);
-        }
+        // Access from the fresh server check, both ways: a purchase shows as
+        // owned, and a refund or "reset to new buyer" shows as not owned.
+        _selectedPackage = package.copyWith(
+          isPurchased: result.isPurchased,
+          accessRevoked: result.accessRevoked,
+          previousAccessEnded: result.previousAccessEnded,
+          previousAccessEndedAt: result.previousAccessEndedAt,
+        );
         _isLoading = false;
       });
     } catch (e) {
@@ -161,6 +179,7 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
 
     if (shouldEnroll == true && mounted && _selectedPackage != null) {
       if (WebStoreLauncher.shouldUseWebStore) {
+        _sentToWebStore = true;
         WebStoreLauncher.openProductPage(context, productType: 'packages', productId: _selectedPackage!.packageId);
       } else {
         context.push('/package-access?packageId=${_selectedPackage!.packageId}&packageType=Practical');
@@ -177,9 +196,12 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
     final hPadding = isTablet ? ResponsiveHelper.horizontalPadding(context) : 16.0;
 
     final dashboardProvider = Provider.of<DashboardProvider>(context);
-    // Use selected package's purchase status when viewing a specific package,
+    // Use selected package's purchase status when viewing a specific package
+    // (fresh from the server, so a reset or a refund locks it at once),
     // otherwise fall back to type-level subscription check for the landing page
-    final isSubscribed = (_selectedPackage?.isPurchased ?? false) || dashboardProvider.hasPracticalSubscription || widget.isSubscribed;
+    final isSubscribed = _selectedPackage != null
+        ? _selectedPackage!.isPurchased
+        : (dashboardProvider.hasPracticalSubscription || widget.isSubscribed);
 
     final backgroundColor = isDark ? AppColors.darkBackground : Colors.white;
     final textColor = isDark ? AppColors.darkTextPrimary : const Color(0xFF000000);
@@ -278,28 +300,15 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
               ),
             ),
 
-            // Revoked banner
-            if (_selectedPackage?.accessRevoked == true)
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                color: const Color(0xFFE53935).withValues(alpha: 0.1),
-                child: Row(
-                  children: [
-                    const Icon(Icons.block, size: 18, color: Color(0xFFE53935)),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        'Your access to this package has been revoked. Contact support for assistance.',
-                        style: TextStyle(
-                          fontFamily: 'Poppins',
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                          color: isDark ? const Color(0xFFEF9A9A) : const Color(0xFFB71C1C),
-                        ),
-                      ),
-                    ),
-                  ],
+            // Earlier access that ended: one quiet line. The package is
+            // offered again like any other; content stays locked.
+            if (_selectedPackage?.earlierAccessNote != null)
+              Padding(
+                padding: EdgeInsets.fromLTRB(hPadding, 0, hPadding, 8),
+                child: EarlierAccessNote(
+                  note: _selectedPackage!.earlierAccessNote!,
+                  isDark: isDark,
+                  isTablet: isTablet,
                 ),
               ),
 
@@ -1293,6 +1302,7 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
                     child: ElevatedButton(
                       onPressed: () {
                         if (WebStoreLauncher.shouldUseWebStore) {
+                          _sentToWebStore = true;
                           WebStoreLauncher.openProductPage(context, productType: 'packages', productId: pkg.packageId);
                         } else {
                           context.push('/package-access?packageId=${pkg.packageId}&packageType=Practical');
@@ -1823,7 +1833,7 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
     final featureGap = isTablet ? 12.0 : 8.0;
     final featureIconGap = isTablet ? 12.0 : 8.0;
     final durationSize = isTablet ? 15.0 : 12.0;
-    final btnHeight = isTablet ? 56.0 : 40.0;
+    final btnHeight = isTablet ? 56.0 : 48.0;
     final btnFontSize = isTablet ? 19.0 : 16.0;
     final btnRadius = isTablet ? 28.0 : 22.0;
 
@@ -1844,7 +1854,12 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
                   padding: EdgeInsets.only(top: closePad, right: closePad),
                   child: GestureDetector(
                     onTap: () => Navigator.of(dialogContext).pop(false),
-                    child: Icon(Icons.close, size: closeSize, color: secondaryTextColor),
+                    behavior: HitTestBehavior.opaque,
+                    child: SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: Center(child: Icon(Icons.close, size: closeSize, color: secondaryTextColor)),
+                    ),
                   ),
                 ),
               ),

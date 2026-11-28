@@ -10,6 +10,16 @@ plugins {
     id("com.google.gms.google-services")
 }
 
+// Sideloaded test APKs only; default builds and Play bundles are unchanged.
+// Most of the APK is the Zoom SDK's native code (~260 MB per CPU type,
+// stored uncompressed), and a universal APK carries it for every CPU type.
+//   PGME_ANDROID_ABI=arm64-v8a       package one CPU type (Play does this
+//                                     per device by itself for bundles)
+//   PGME_COMPRESS_NATIVE_LIBS=true   store the .so files compressed: smaller
+//                                     download, unpacked on install
+val singleAbi: String? = System.getenv("PGME_ANDROID_ABI")?.takeIf { it.isNotBlank() }
+val compressNativeLibs: Boolean = System.getenv("PGME_COMPRESS_NATIVE_LIBS") == "true"
+
 val keystorePropertiesFile = rootProject.file("key.properties")
 val keystoreProperties = Properties()
 if (keystorePropertiesFile.exists()) {
@@ -36,6 +46,12 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        if (singleAbi != null) {
+            ndk {
+                abiFilters.clear()
+                abiFilters += singleAbi
+            }
+        }
     }
 
     signingConfigs {
@@ -87,6 +103,7 @@ android {
 
         // Handle native library conflicts (libc++_shared.so)
         jniLibs {
+            if (compressNativeLibs) useLegacyPackaging = true
             pickFirsts += setOf("lib/*/libc++_shared.so")
         }
     }

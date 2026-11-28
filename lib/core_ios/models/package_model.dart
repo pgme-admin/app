@@ -1,6 +1,18 @@
 import 'package:json_annotation/json_annotation.dart';
+import 'package:pgme/core/utils/package_type_slug.dart';
+import 'package:pgme/core/utils/purchase_display.dart';
 
 part 'package_model.g.dart';
+
+/// `true` only for a real boolean true. Servers that predate a flag omit it.
+bool _isTrue(Object? value) => value == true;
+
+/// A non-empty string (an ISO date from the API), or null.
+String? _textOrNull(Object? value) {
+  if (value is! String) return null;
+  final text = value.trim();
+  return text.isEmpty ? null : text;
+}
 
 /// Converts features from API (can be String or List) to List<String>
 List<String>? _featuresFromJson(dynamic value) {
@@ -83,7 +95,12 @@ class PackageModel {
   final String name;
 
   @JsonKey(name: 'package_type')
-  final String? type; // "Theory", "Practical"
+  final String? type; // "Theory", "Practical", "Combos" (admin-editable)
+
+  /// Stable type id ('theory', 'practical', 'combo'). Never compare [type]:
+  /// it is free text, and the combo type is named "Combos" in production.
+  @JsonKey(name: 'package_type_slug')
+  final String? packageTypeSlug;
 
   final String? description;
 
@@ -131,8 +148,19 @@ class PackageModel {
   @JsonKey(name: 'is_purchased', defaultValue: false)
   final bool isPurchased;
 
+  /// Older servers' word for "had this package, has no access now". The app
+  /// treats it as not owned and buyable, never as a dead end.
   @JsonKey(name: 'access_revoked', defaultValue: false)
   final bool accessRevoked;
+
+  /// The student owned this package before and the access ended (refund,
+  /// dispute, admin action or expiry). Newer servers only; false otherwise.
+  @JsonKey(name: 'previous_access_ended', fromJson: _isTrue)
+  final bool previousAccessEnded;
+
+  /// When that earlier access ended (ISO date), when the server knows.
+  @JsonKey(name: 'previous_access_ended_at', fromJson: _textOrNull)
+  final String? previousAccessEndedAt;
 
   @JsonKey(name: 'expires_at')
   final String? expiresAt;
@@ -159,6 +187,7 @@ class PackageModel {
     required this.packageId,
     required this.name,
     this.type,
+    this.packageTypeSlug,
     this.description,
     required this.price,
     this.originalPrice,
@@ -176,6 +205,8 @@ class PackageModel {
     required this.displayOrder,
     required this.isPurchased,
     required this.accessRevoked,
+    this.previousAccessEnded = false,
+    this.previousAccessEndedAt,
     this.expiresAt,
     required this.hasTiers,
     this.tiers,
@@ -189,6 +220,34 @@ class PackageModel {
       _$PackageModelFromJson(json);
 
   Map<String, dynamic> toJson() => _$PackageModelToJson(this);
+
+  /// Stable package-type slug, falling back to one derived from the display
+  /// name when the backend predates `package_type_slug`.
+  String? get typeSlug =>
+      PackageTypeSlug.resolve(slug: packageTypeSlug, name: type);
+
+  bool get isTheory => typeSlug == PackageTypeSlug.theory;
+  bool get isPractical => typeSlug == PackageTypeSlug.practical;
+  bool get isCombo => typeSlug == PackageTypeSlug.combo;
+
+  /// Owned before, not now (refund, dispute, admin action, expiry). Such a
+  /// package is shown and sold exactly like one never bought.
+  bool get hadEarlierAccessEnded => hadEarlierAccess(
+        owned: isPurchased,
+        previousAccessEnded: previousAccessEnded,
+        accessRevoked: accessRevoked,
+        endedAt: previousAccessEndedAt,
+      );
+
+  /// "Your earlier access to this package ended on 12 Nov 2026." (no date on
+  /// servers that do not send one), or null. The only trace of that history
+  /// a student ever sees; it never says why.
+  String? get earlierAccessNote => previousAccessNote(
+        owned: isPurchased,
+        previousAccessEnded: previousAccessEnded,
+        accessRevoked: accessRevoked,
+        endedAt: previousAccessEndedAt,
+      );
 
   /// Whether this package has rich HTML content
   bool get hasRichDescription =>
@@ -207,6 +266,7 @@ class PackageModel {
     String? packageId,
     String? name,
     String? type,
+    String? packageTypeSlug,
     String? description,
     int? price,
     int? originalPrice,
@@ -224,6 +284,8 @@ class PackageModel {
     int? displayOrder,
     bool? isPurchased,
     bool? accessRevoked,
+    bool? previousAccessEnded,
+    String? previousAccessEndedAt,
     String? expiresAt,
     bool? hasTiers,
     List<PackageTier>? tiers,
@@ -236,6 +298,7 @@ class PackageModel {
       packageId: packageId ?? this.packageId,
       name: name ?? this.name,
       type: type ?? this.type,
+      packageTypeSlug: packageTypeSlug ?? this.packageTypeSlug,
       description: description ?? this.description,
       price: price ?? this.price,
       originalPrice: originalPrice ?? this.originalPrice,
@@ -253,6 +316,8 @@ class PackageModel {
       displayOrder: displayOrder ?? this.displayOrder,
       isPurchased: isPurchased ?? this.isPurchased,
       accessRevoked: accessRevoked ?? this.accessRevoked,
+      previousAccessEnded: previousAccessEnded ?? this.previousAccessEnded,
+      previousAccessEndedAt: previousAccessEndedAt ?? this.previousAccessEndedAt,
       expiresAt: expiresAt ?? this.expiresAt,
       hasTiers: hasTiers ?? this.hasTiers,
       tiers: tiers ?? this.tiers,

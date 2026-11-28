@@ -64,6 +64,22 @@ import FirebaseMessaging
         result(self.getFreeDiskSpaceMB())
       case "getTotalDiskSpace":
         result(self.getTotalDiskSpaceMB())
+      case "excludeFromBackup":
+        // Downloads (paid videos, PDFs, EPUBs) can be downloaded again and must
+        // not leave the app through iCloud or computer backups.
+        guard let path = (call.arguments as? [String: Any])?["path"] as? String else {
+          result(FlutterError(code: "bad_args", message: "path required", details: nil))
+          return
+        }
+        var url = URL(fileURLWithPath: path)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        do {
+          try url.setResourceValues(values)
+          result(true)
+        } catch {
+          result(FlutterError(code: "exclude_failed", message: error.localizedDescription, details: nil))
+        }
       default:
         result(FlutterMethodNotImplemented)
       }

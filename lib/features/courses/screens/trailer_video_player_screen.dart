@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:go_router/go_router.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
 
 class TrailerVideoPlayerScreen extends StatefulWidget {
   final String videoUrl;
@@ -149,9 +150,12 @@ class _TrailerVideoPlayerScreenState extends State<TrailerVideoPlayerScreen> wit
       backgroundColor: Colors.black,
       appBar: AppBar(
         backgroundColor: Colors.black,
+        // Slides up like a sheet, so it closes with X (iOS convention); Home
+        // when nothing is under it.
         leading: IconButton(
           icon: const Icon(Icons.close, color: Colors.white),
-          onPressed: () => context.pop(),
+          tooltip: 'Close',
+          onPressed: () => AppBack.back(context),
         ),
         title: Text(
           widget.videoTitle,

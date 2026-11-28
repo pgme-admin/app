@@ -42,6 +42,22 @@ class PackageTypeSlug {
     return derive(name);
   }
 
+  /// The package types the app sells, shown under "What We Offer".
+  static const Set<String> offered = {theory, practical, combo};
+
+  /// Which of [offered] a display name means, or null for any other type.
+  /// An admin can write the combo type as "Combos", "COMBO", "Combo Pack" or
+  /// "Theory + Practical"; its cards must not disappear because of that.
+  static String? kindOf(String? name) {
+    final slug = derive(name);
+    if (slug == null) return null;
+    if (offered.contains(slug)) return slug;
+    final words = slug.split('-').map(derive).toSet();
+    if (words.contains(combo)) return combo;
+    if (words.contains(theory) && words.contains(practical)) return combo;
+    return null;
+  }
+
   /// Whether a package type is [expected], tolerating a missing server slug,
   /// casing, and singular/plural naming.
   static bool matches({

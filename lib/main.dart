@@ -24,6 +24,7 @@ import 'package:pgme/features/courses/providers/enrolled_courses_provider.dart';
 import 'package:pgme/features/courses/providers/download_provider.dart';
 import 'package:pgme/core/providers/mini_player_provider.dart';
 import 'package:pgme/core/services/memory_monitor.dart';
+import 'package:pgme/core/widgets/session_ended_overlay.dart';
 
 /// Lets a build permit screenshots and screen recording.
 ///
@@ -187,6 +188,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
             darkTheme: AppTheme.darkTheme,
             themeMode: themeProvider.isDarkMode ? ThemeMode.dark : ThemeMode.light,
             routerConfig: AppRouter.router,
+            scaffoldMessengerKey: rootScaffoldMessengerKey,
             scrollBehavior: const MaterialScrollBehavior().copyWith(
               physics: const ClampingScrollPhysics(),
               overscroll: false,
@@ -206,7 +208,11 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
                   ]);
                 }
               }
-              return child!;
+              // Session-ended handling for every screen, above the navigator.
+              return SessionEndedOverlay(
+                onSignInRequested: () => AppRouter.router.go('/login'),
+                child: child!,
+              );
             },
           );
         },

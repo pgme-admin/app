@@ -40,6 +40,37 @@ void main() {
     });
   });
 
+  group('PackageTypeSlug.kindOf (guest dashboard cards)', () {
+    test('the combo type under any name an admin gives it', () {
+      for (final name in [
+        'Combo',
+        'Combos',
+        'COMBO',
+        ' combos ',
+        'Combo Pack',
+        'Theory + Practical',
+        'Theory & Practicals',
+        'THEORY AND PRACTICAL',
+        'Practical / Theory',
+      ]) {
+        expect(PackageTypeSlug.kindOf(name), PackageTypeSlug.combo,
+            reason: name);
+      }
+    });
+
+    test('theory and practical, any casing or plural', () {
+      expect(PackageTypeSlug.kindOf('THEORY'), PackageTypeSlug.theory);
+      expect(PackageTypeSlug.kindOf('Practicals'), PackageTypeSlug.practical);
+      expect(PackageTypeSlug.kindOf('practical'), PackageTypeSlug.practical);
+    });
+
+    test('other types still have no card', () {
+      for (final name in [null, '', 'Test Series', 'Theory Notes', 'Workshops']) {
+        expect(PackageTypeSlug.kindOf(name), isNull, reason: '$name');
+      }
+    });
+  });
+
   group('PackageModel.typeSlug', () {
     test('prefers the server slug over the display name', () {
       // Admin renames the type; the slug keeps clients stable.

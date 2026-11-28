@@ -8,6 +8,7 @@ import 'package:pgme/core/models/offline_video_model.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/features/courses/providers/download_provider.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
+import 'package:pgme/core/widgets/tappable.dart';
 
 class DownloadsScreen extends StatefulWidget {
   const DownloadsScreen({super.key});
@@ -131,16 +132,16 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                     bottom: isTablet ? 16 : 12),
                 child: Row(
                   children: [
-                    GestureDetector(
-                      onTap: () {
+                    AppBackButton(
+                      color: textColor,
+                      boxSize: headerIconSize,
+                      onPressed: () {
                         if (context.canPop()) {
                           context.pop();
                         } else {
                           context.go('/home');
                         }
                       },
-                      child: Icon(Icons.arrow_back,
-                          size: headerIconSize, color: textColor),
                     ),
                     SizedBox(width: isTablet ? 16 : 12),
                     Expanded(
@@ -156,8 +157,10 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                       ),
                     ),
                     if (downloads.isNotEmpty)
-                      GestureDetector(
+                      Tappable(
                         onTap: () => _confirmDeleteAll(dp),
+                        semanticLabel: 'Delete all downloads',
+                        excludeChildSemantics: true,
                         child: Icon(Icons.delete_outline,
                             size: headerIconSize, color: secondaryTextColor),
                       ),
@@ -167,13 +170,16 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
 
               // Content
               Expanded(
-                child: !hasContent
+                // Until the saved list is read, a spinner (not "No Downloads").
+                child: !dp.isLoaded && !hasContent
+                    ? Center(
+                        child: CircularProgressIndicator(color: iconColor))
+                    : !hasContent
                     ? _buildEmptyState(
                         isDark, isTablet, textColor, secondaryTextColor)
                     : RefreshIndicator(
-                        onRefresh: () async {
-                          await Provider.of<DownloadProvider>(context, listen: false).loadDownloads();
-                        },
+                        onRefresh: () =>
+                            Provider.of<DownloadProvider>(context, listen: false).refresh(),
                         child: SingleChildScrollView(
                         physics: const AlwaysScrollableScrollPhysics(),
                         child: Center(
@@ -361,8 +367,10 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                       ),
                       SizedBox(width: isTablet ? 10 : 8),
                       // Cancel button
-                      GestureDetector(
+                      Tappable(
                         onTap: () => dp.cancelDownload(videoId),
+                        semanticLabel: 'Cancel download',
+                        excludeChildSemantics: true,
                         child: Icon(
                           Icons.close,
                           size: isTablet ? 28.0 : 22.0,
@@ -506,8 +514,10 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                     ),
                   ),
                   SizedBox(width: isTablet ? 8 : 4),
-                  GestureDetector(
+                  Tappable(
                     onTap: () => dp.clearFailure(videoId),
+                    semanticLabel: 'Dismiss',
+                    excludeChildSemantics: true,
                     child: Padding(
                       padding: EdgeInsets.all(isTablet ? 6.0 : 4.0),
                       child: Icon(
@@ -643,8 +653,10 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                   ),
                   SizedBox(width: isTablet ? 8 : 4),
                   // Dismiss button
-                  GestureDetector(
+                  Tappable(
                     onTap: () => dp.clearFailure(videoId),
+                    semanticLabel: 'Dismiss',
+                    excludeChildSemantics: true,
                     child: Padding(
                       padding: EdgeInsets.all(isTablet ? 6.0 : 4.0),
                       child: Icon(
@@ -953,8 +965,10 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
             ),
 
             // Delete button
-            GestureDetector(
+            Tappable(
               onTap: () => _confirmDelete(downloadProvider, video),
+              semanticLabel: 'Delete download',
+              excludeChildSemantics: true,
               child: Padding(
                 padding: EdgeInsets.all(isTablet ? 8.0 : 6.0),
                 child: Icon(

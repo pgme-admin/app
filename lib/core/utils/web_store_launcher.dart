@@ -32,10 +32,19 @@ class WebStoreLauncher {
   /// 4. Otherwise show the "Leaving the App" confirmation modal.
   /// 5. On user confirm, fetch the web-login token and open Safari with
   ///    `{baseUrl}/{productType}/{productId}?token=...`.
+  ///
+  /// [tierIndex] carries the plan the customer picked in the app (and
+  /// [intent] "renew" for a renewal of the plan they own) as `tier` / `intent`
+  /// query parameters, so the store can open on the same plan. They are added
+  /// to the browser URL only; the login token's redirect path stays the plain
+  /// product path. The web store keeps these parameters when it strips the
+  /// token, but has to read them itself to preselect the plan.
   static Future<void> openProductPage(
     BuildContext context, {
     required String productType,
     required String productId,
+    int? tierIndex,
+    String? intent,
   }) async {
     final scaffoldMessenger = ScaffoldMessenger.of(context);
     final navigator = Navigator.of(context, rootNavigator: true);
@@ -91,7 +100,14 @@ class WebStoreLauncher {
       return;
     }
 
-    final url = Uri.parse('$baseUrl$redirectPath?token=$tokenResult');
+    final extra = <String, String>{
+      if (tierIndex != null) 'tier': '$tierIndex',
+      if (intent != null && intent.isNotEmpty) 'intent': intent,
+    };
+    final extraQuery = extra.entries
+        .map((e) => '&${Uri.encodeQueryComponent(e.key)}=${Uri.encodeQueryComponent(e.value)}')
+        .join();
+    final url = Uri.parse('$baseUrl$redirectPath?token=$tokenResult$extraQuery');
     final launched = await launchUrl(url, mode: LaunchMode.externalApplication);
 
     if (launched) {

@@ -30,18 +30,41 @@ class BookmarkService {
     required String documentId,
     required int pageNumber,
     String? note,
+    // Sent to servers since 27 Nov 2026 (older ones ignore them):
+    String? location,
+    String? clientId,
+    String? chapterHref,
+    String? chapterTitle,
+    int? pageTotal,
+    String? pageLayout,
   }) async {
+    final data = {
+      'document_id': documentId,
+      'page_number': pageNumber,
+      if (note != null) 'note': note,
+      if (location != null) 'location': location,
+      if (clientId != null) 'client_id': clientId,
+      if (chapterHref != null) 'chapter_href': chapterHref,
+      if (chapterTitle != null) 'chapter_title': chapterTitle,
+      if (pageTotal != null) 'page_total': pageTotal,
+      if (pageLayout != null) 'page_layout': pageLayout,
+    };
     try {
-      final response = await _apiService.dio.post(
-        ApiConstants.documentBookmarks,
-        data: {
-          'document_id': documentId,
-          'page_number': pageNumber,
-          if (note != null) 'note': note,
-        },
-      );
+      Response<dynamic> response;
+      try {
+        response =
+            await _apiService.dio.post(ApiConstants.documentBookmarks, data: data);
+      } on DioException catch (e) {
+        // No answer (offline, timeout): the save may have reached the server.
+        // With a client id, asking again returns that bookmark, not a second.
+        if (e.response != null || clientId == null) rethrow;
+        response =
+            await _apiService.dio.post(ApiConstants.documentBookmarks, data: data);
+      }
 
-      if (response.statusCode == 201 && response.data['success'] == true) {
+      // 200: the same client id was saved before (a retry); that bookmark.
+      if ((response.statusCode == 201 || response.statusCode == 200) &&
+          response.data['success'] == true) {
         return response.data['data'] as Map<String, dynamic>;
       }
       throw Exception(response.data['message'] ?? 'Failed to add bookmark');

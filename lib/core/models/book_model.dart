@@ -1,4 +1,5 @@
 import 'package:json_annotation/json_annotation.dart';
+import 'package:pgme/core/utils/json_fields.dart';
 
 part 'book_model.g.dart';
 
@@ -65,6 +66,14 @@ class BookModel {
   @JsonKey(name: 'ebook_file_size_mb')
   final double? ebookFileSizeMb;
 
+  /// A free sample can be read. False from servers without samples.
+  @JsonKey(name: 'has_sample', fromJson: jsonTrue)
+  final bool hasSample;
+
+  /// 'epub' or 'pdf' (null when the server does not say).
+  @JsonKey(name: 'sample_format', fromJson: jsonText)
+  final String? sampleFormat;
+
   BookModel({
     required this.bookId,
     required this.title,
@@ -91,6 +100,8 @@ class BookModel {
     this.ebook = false,
     this.ebookFileFormat,
     this.ebookFileSizeMb,
+    this.hasSample = false,
+    this.sampleFormat,
   });
 
   factory BookModel.fromJson(Map<String, dynamic> json) =>
@@ -143,6 +154,8 @@ class BookModel {
     bool? ebook,
     String? ebookFileFormat,
     double? ebookFileSizeMb,
+    bool? hasSample,
+    String? sampleFormat,
   }) {
     return BookModel(
       bookId: bookId ?? this.bookId,
@@ -170,6 +183,8 @@ class BookModel {
       ebook: ebook ?? this.ebook,
       ebookFileFormat: ebookFileFormat ?? this.ebookFileFormat,
       ebookFileSizeMb: ebookFileSizeMb ?? this.ebookFileSizeMb,
+      hasSample: hasSample ?? this.hasSample,
+      sampleFormat: sampleFormat ?? this.sampleFormat,
     );
   }
 }

@@ -6,8 +6,6 @@ import 'package:pgme/core/providers/mini_player_provider.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/widgets/mini_player_widget.dart';
-import 'package:pgme/features/auth/providers/auth_provider.dart';
-import 'package:pgme/features/auth/widgets/session_invalidated_modal.dart';
 
 class AppScaffold extends StatelessWidget {
   final Widget child;
@@ -49,7 +47,6 @@ class AppScaffold extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final themeProvider = Provider.of<ThemeProvider>(context);
-    final authProvider = Provider.of<AuthProvider>(context);
     final isDark = themeProvider.isDarkMode;
     final isTablet = ResponsiveHelper.isTablet(context);
 
@@ -188,11 +185,9 @@ class AppScaffold extends StatelessWidget {
             child: const MiniPlayerWidget(),
           ),
 
-          // Session Invalidated Modal (blocks entire screen)
-          if (authProvider.isSessionInvalidated)
-            const Positioned.fill(
-              child: SessionInvalidatedModal(),
-            ),
+          // The session-ended card is shown app-wide by SessionEndedOverlay
+          // (lib/main.dart), not here, so it also covers screens outside
+          // this shell.
         ],
       ),
     );
@@ -216,38 +211,52 @@ class AppScaffold extends StatelessWidget {
     final currentLocation = GoRouterState.of(context).uri.toString();
     final isOnCurrentRoute = currentLocation.startsWith(route.split('?').first);
 
-    return GestureDetector(
-      onTap: () {
-        if (!isOnCurrentRoute) {
-          context.go(route);
-        }
-      },
-      behavior: HitTestBehavior.opaque,
-      child: SizedBox(
-        width: itemWidth,
-        height: itemHeight,
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              isActive ? activeIcon : icon,
-              color: isActive ? activeColor : inactiveColor,
-              size: iconSize,
-            ),
-            if (isActive) ...[
-              const SizedBox(height: 2),
-              Text(
-                label,
-                style: TextStyle(
-                  fontFamily: 'Poppins',
-                  fontSize: labelSize,
-                  fontWeight: FontWeight.w600,
-                  color: activeColor,
-                  height: 1.2,
-                ),
+    // Only the active tab shows its name, so every tab carries it for
+    // screen readers, with its selected state.
+    return Semantics(
+      button: true,
+      selected: isActive,
+      label: label,
+      excludeSemantics: true,
+      child: GestureDetector(
+        onTap: () {
+          if (!isOnCurrentRoute) {
+            context.go(route);
+          }
+        },
+        behavior: HitTestBehavior.opaque,
+        child: SizedBox(
+          width: itemWidth,
+          height: itemHeight,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                isActive ? activeIcon : icon,
+                color: isActive ? activeColor : inactiveColor,
+                size: iconSize,
               ),
+              if (isActive) ...[
+                const SizedBox(height: 2),
+                // One line that shrinks with large system text rather than
+                // wrapping out of the bar.
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    style: TextStyle(
+                      fontFamily: 'Poppins',
+                      fontSize: labelSize,
+                      fontWeight: FontWeight.w600,
+                      color: activeColor,
+                      height: 1.2,
+                    ),
+                  ),
+                ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
     );

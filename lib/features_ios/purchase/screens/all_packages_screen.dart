@@ -6,9 +6,11 @@ import 'package:pgme/core_ios/theme/app_theme.dart';
 import 'package:pgme/core_ios/models/package_model.dart';
 import 'package:pgme/core_ios/services/dashboard_service.dart';
 import 'package:pgme/features_ios/home/providers/dashboard_provider.dart';
-import 'package:pgme/core_ios/widgets/shimmer_widgets.dart';
 import 'package:pgme/core_ios/utils/responsive_helper.dart';
 import 'package:pgme/core_ios/utils/web_store_launcher.dart';
+import 'package:pgme/core/utils/package_type_slug.dart';
+import 'package:pgme/core/utils/purchase_display.dart';
+import 'package:pgme/features_ios/purchase/widgets/purchase_states.dart';
 
 class AllPackagesScreen extends StatefulWidget {
   const AllPackagesScreen({super.key});
@@ -24,6 +26,13 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
   List<PackageModel> _packages = [];
   String? _error;
   final DashboardService _dashboardService = DashboardService();
+
+  /// Set when this screen sends the student to the web store. The shared
+  /// "awaiting purchase" flag is consumed by the home shell first (it
+  /// refreshes the dashboard), so this screen remembers on its own and
+  /// reloads when the student comes back: a package bought there shows as
+  /// owned here at once.
+  bool _sentToWebStore = false;
 
   @override
   void initState() {
@@ -42,13 +51,19 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
     if (state == AppLifecycleState.resumed &&
-        WebStoreLauncher.awaitingExternalPurchase) {
+        (_sentToWebStore || WebStoreLauncher.awaitingExternalPurchase)) {
+      _sentToWebStore = false;
       WebStoreLauncher.clearAwaitingPurchase();
       _loadPackages();
     }
   }
 
   Future<void> _loadPackages() async {
+    // A refresh keeps the cards on screen; only the first load shows the
+    // skeleton.
+    final selectedId = _packages.isNotEmpty
+        ? _packages[_selectedIndex.clamp(0, _packages.length - 1)].packageId
+        : null;
     setState(() {
       _isLoading = true;
       _error = null;
@@ -65,44 +80,59 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
         forceRefresh: true,
       );
 
-      // Filter to only show Theory, Practical and Combo packages
-      final filteredPackages = allPackages.where((pkg) {
-        final type = pkg.type?.toLowerCase();
-        return type == 'theory' || type == 'practical' || type == 'combo';
-      }).toList();
+      // Filter to only show Theory, Practical and Combo packages, matched on
+      // the stable slug: the combo type is named "Combos" in production, and
+      // comparing the display name dropped every combo from this list.
+      const visibleTypes = {
+        PackageTypeSlug.theory,
+        PackageTypeSlug.practical,
+        PackageTypeSlug.combo,
+      };
+      final filteredPackages = allPackages
+          .where((pkg) => visibleTypes.contains(pkg.typeSlug))
+          .toList();
 
       if (mounted) {
         setState(() {
           _packages = filteredPackages;
+          final kept = selectedId == null
+              ? -1
+              : filteredPackages.indexWhere((p) => p.packageId == selectedId);
+          _selectedIndex = kept >= 0
+              ? kept
+              : (filteredPackages.isEmpty ? 0 : _selectedIndex.clamp(0, filteredPackages.length - 1));
           _isLoading = false;
         });
       }
     } catch (e) {
       if (mounted) {
+        final hadData = _packages.isNotEmpty;
         setState(() {
-          _error = e.toString();
+          _error = hadData ? null : e.toString();
           _isLoading = false;
         });
+        if (hadData) {
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            const SnackBar(content: Text('Could not refresh. Showing the last loaded packages.')),
+          );
+        }
       }
     }
   }
 
-  String _formatPrice(int price) {
-    return '';
-    return '₹${price.toString().replaceAllMapped(RegExp(r'(\d{1,3})(?=(\d{3})+(?!\d))'), (Match m) => '${m[1]},')}';
-  }
-
-  String _formatDuration(int? days) {
-    if (days == null) return '';
-    if (days >= 365) {
-      final years = days ~/ 365;
-      return '$years ${years == 1 ? 'year' : 'years'}';
-    } else if (days >= 30) {
-      final months = days ~/ 30;
-      return '$months ${months == 1 ? 'month' : 'months'}';
-    } else {
-      return '$days ${days == 1 ? 'day' : 'days'}';
+  /// "6 months or 12 months" for a package with plans, "6 months" for a
+  /// single-plan one. The iOS app shows no prices (purchases happen on the
+  /// web store), so the plan length is what a card says about the offer.
+  String _planLengths(PackageModel package) {
+    final tiers = (package.hasTiers ? package.tiers : null) ?? const <PackageTier>[];
+    if (tiers.isEmpty) return formatPlanDuration(package.durationDays);
+    final labels = <String>[];
+    for (final t in tiers) {
+      final l = formatPlanDuration(t.durationDays);
+      if (l.isNotEmpty && !labels.contains(l)) labels.add(l);
     }
+    if (labels.length <= 1) return labels.isEmpty ? '' : labels.first;
+    return '${labels.sublist(0, labels.length - 1).join(', ')} or ${labels.last}';
   }
 
   int _calculateDiscount(int price, int? originalPrice) {
@@ -110,11 +140,17 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
     return ((originalPrice - price) * 100 / originalPrice).round();
   }
 
-  List<Color> _getGradientColors(String? type, bool isDark) {
-    if (type == 'Practical') {
+  List<Color> _getGradientColors(String? typeSlug, bool isDark) {
+    if (typeSlug == PackageTypeSlug.practical) {
       return isDark
           ? [const Color(0xFF3D2A6B), const Color(0xFF6B4EAF)]
           : [const Color(0xFF6B4EAF), const Color(0xFF9D7FD9)];
+    }
+    if (typeSlug == PackageTypeSlug.combo) {
+      // Spans the theory blue and the practical violet, as on Android.
+      return isDark
+          ? [const Color(0xFF14275E), const Color(0xFF4A3A8F)]
+          : [const Color(0xFF1847A2), const Color(0xFF7B5FC4)];
     }
     // Theory or default
     return isDark
@@ -122,9 +158,12 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
         : [const Color(0xFF1847A2), const Color(0xFF5B9BD5)];
   }
 
-  IconData _getPackageIcon(String? type) {
-    if (type == 'Practical') {
+  IconData _getPackageIcon(String? typeSlug) {
+    if (typeSlug == PackageTypeSlug.practical) {
       return Icons.science_outlined;
+    }
+    if (typeSlug == PackageTypeSlug.combo) {
+      return Icons.workspaces_outline;
     }
     return Icons.menu_book_outlined;
   }
@@ -136,37 +175,22 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
   }
 
   void _enrollPackage(PackageModel package) {
-    if (package.accessRevoked) {
-      // Show revoked message
-      showDialog(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('Access Revoked'),
-          content: const Text(
-            'Your access to this package has been revoked. Please contact support for assistance.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('OK'),
-            ),
-          ],
-        ),
-      );
-      return;
-    }
+    // A package whose earlier access ended (refund, dispute, admin action) is
+    // not owned: it goes to the web store like any other, never blocked.
     if (package.isPurchased) {
       context.pop();
       // Navigate to appropriate series screen based on package type
       // Don't pass packageId so it shows the landing page with options
-      if (package.type == 'Theory') {
+      if (package.isTheory || package.isCombo) {
+        // A combo grants both halves; theory is the usual entry point.
         context.push('/revision-series?subscribed=true');
-      } else if (package.type == 'Practical') {
+      } else if (package.isPractical) {
         context.push('/practical-series?subscribed=true');
       } else {
         context.go('/home');
       }
     } else if (WebStoreLauncher.shouldUseWebStore) {
+      _sentToWebStore = true;
       WebStoreLauncher.openProductPage(
         context,
         productType: 'packages',
@@ -198,40 +222,32 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
 
     final hPadding = isTablet ? ResponsiveHelper.horizontalPadding(context) : 16.0;
 
-    if (_isLoading) {
-      return Scaffold(
-        backgroundColor: backgroundColor,
-        body: ShimmerWidgets.packageGridShimmer(isDark: isDark),
+    // The header stays put through loading, errors and refreshes, so the
+    // screen never jumps; only the area under it changes.
+    final Widget stateContent;
+    if (_packages.isEmpty && _isLoading) {
+      stateContent = PackageListSkeleton(
+        isDark: isDark,
+        isTablet: isTablet,
+        padding: EdgeInsets.only(top: isTablet ? 26 : 20, left: hPadding, right: hPadding),
       );
-    }
-
-    if (_error != null || _packages.isEmpty) {
-      return Scaffold(
-        backgroundColor: backgroundColor,
-        body: Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.error_outline, size: isTablet ? 60 : 48, color: secondaryTextColor),
-              SizedBox(height: isTablet ? 20 : 16),
-              Text(
-                _error != null ? 'Failed to load packages' : 'No packages available',
-                style: TextStyle(
-                  fontFamily: 'Poppins',
-                  fontSize: isTablet ? 20 : 16,
-                  color: textColor,
-                ),
-              ),
-              SizedBox(height: isTablet ? 20 : 16),
-              ElevatedButton(
-                onPressed: _loadPackages,
-                style: ElevatedButton.styleFrom(backgroundColor: priceColor),
-                child: const Text('Retry'),
-              ),
-            ],
-          ),
+    } else if (_packages.isEmpty) {
+      final failed = _error != null;
+      stateContent = RefreshIndicator(
+        onRefresh: _loadPackages,
+        child: PurchaseStateMessage(
+          icon: failed ? Icons.wifi_off_rounded : Icons.inventory_2_outlined,
+          title: failed ? 'Could not load packages' : 'No packages yet',
+          message: failed
+              ? 'Check your connection and try again.'
+              : 'Packages for your subject will appear here.',
+          onAction: _loadPackages,
+          isDark: isDark,
+          isTablet: isTablet,
         ),
       );
+    } else {
+      stateContent = const SizedBox.shrink();
     }
 
     return Scaffold(
@@ -297,13 +313,13 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
 
           // Package List
           Expanded(
-            child: Center(
+            child: _packages.isEmpty ? stateContent : Center(
               child: ConstrainedBox(
                 constraints: BoxConstraints(maxWidth: ResponsiveHelper.getMaxContentWidth(context)),
                 child: RefreshIndicator(
                   onRefresh: _loadPackages,
                   child: ListView.builder(
-                  padding: EdgeInsets.only(top: isTablet ? 26 : 20, left: hPadding, right: hPadding, bottom: bottomPadding + (isTablet ? 125 : 100)),
+                  padding: EdgeInsets.only(top: isTablet ? 26 : 20, left: hPadding, right: hPadding, bottom: bottomPadding + (isTablet ? 140 : 116)),
                   itemCount: _packages.length,
                   itemBuilder: (context, index) {
                     final package = _packages[index];
@@ -319,7 +335,7 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
       ),
 
       // Bottom Enroll Button
-      bottomSheet: Container(
+      bottomSheet: _packages.isEmpty ? null : Container(
         padding: EdgeInsets.only(left: isTablet ? 26 : 20, right: isTablet ? 26 : 20, top: isTablet ? 20 : 16, bottom: bottomPadding + (isTablet ? 20 : 16)),
         decoration: BoxDecoration(
           color: surfaceColor,
@@ -356,86 +372,82 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
                         overflow: TextOverflow.ellipsis,
                       ),
                       SizedBox(height: isTablet ? 3 : 2),
-                      Text(
-                        _formatPrice(
-                          _packages[_selectedIndex].hasTiers && _packages[_selectedIndex].tiers != null && _packages[_selectedIndex].tiers!.isNotEmpty
-                              ? _packages[_selectedIndex].startingPrice ?? _packages[_selectedIndex].tiers!.first.effectivePrice
-                              : (_packages[_selectedIndex].isOnSale && _packages[_selectedIndex].salePrice != null
-                                  ? _packages[_selectedIndex].salePrice!
-                                  : _packages[_selectedIndex].price),
+                      // No prices in the iOS app: the plan length instead.
+                      if (_planLengths(_packages[_selectedIndex]).isNotEmpty)
+                        Text(
+                          _planLengths(_packages[_selectedIndex]),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontFamily: 'Poppins',
+                            fontSize: isTablet ? 20 : 16,
+                            fontWeight: FontWeight.w500,
+                            color: priceColor,
+                          ),
                         ),
-                        style: TextStyle(
-                          fontFamily: 'Poppins',
-                          fontSize: isTablet ? 30 : 24,
-                          fontWeight: FontWeight.w400,
-                          color: priceColor,
-                        ),
-                      ),
                     ],
                   ),
                 ),
-                // Enroll/Access Button
-                GestureDetector(
-                  onTap: () => _enrollPackage(_packages[_selectedIndex]),
-                  child: Container(
-                    width: isTablet ? 200 : 160,
-                    height: isTablet ? 66 : 54,
-                    decoration: BoxDecoration(
-                      color: _packages[_selectedIndex].accessRevoked
-                          ? const Color(0xFFE53935)
-                          : _packages[_selectedIndex].isPurchased
-                              ? const Color(0xFF4CAF50)
-                              : buttonColor,
-                      borderRadius: BorderRadius.circular(isTablet ? 21 : 16),
-                      boxShadow: [
-                        BoxShadow(
-                          color: (_packages[_selectedIndex].accessRevoked
-                              ? const Color(0xFFE53935)
-                              : _packages[_selectedIndex].isPurchased
-                                  ? const Color(0xFF4CAF50)
-                                  : buttonColor).withValues(alpha: 0.3),
-                          blurRadius: 12,
-                          offset: const Offset(0, 4),
+                const SizedBox(width: 12),
+                // Enroll/Access Button. A package whose earlier access ended
+                // shows the ordinary Learn More: it is simply not owned.
+                Builder(builder: (context) {
+                  final selected = _packages[_selectedIndex];
+                  final owned = selected.isPurchased;
+                  final color = owned ? const Color(0xFF4CAF50) : buttonColor;
+                  final label = owned ? 'Go to Content' : 'Learn More';
+                  return Semantics(
+                    button: true,
+                    label: '$label, ${selected.name}',
+                    excludeSemantics: true,
+                    child: GestureDetector(
+                      onTap: () => _enrollPackage(selected),
+                      child: Container(
+                        width: isTablet ? 200 : 160,
+                        height: isTablet ? 66 : 54,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        decoration: BoxDecoration(
+                          color: color,
+                          borderRadius: BorderRadius.circular(isTablet ? 21 : 16),
+                          boxShadow: [
+                            BoxShadow(
+                              color: color.withValues(alpha: 0.3),
+                              blurRadius: 12,
+                              offset: const Offset(0, 4),
+                            ),
+                          ],
                         ),
-                      ],
-                    ),
-                    child: Center(
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (_packages[_selectedIndex].accessRevoked)
-                            Padding(
-                              padding: const EdgeInsets.only(right: 6),
-                              child: Icon(Icons.block, color: Colors.white, size: isTablet ? 18 : 16),
-                            )
-                          else if (!_packages[_selectedIndex].isPurchased && WebStoreLauncher.shouldUseWebStore)
-                            const Padding(
-                              padding: EdgeInsets.only(right: 6),
-                              child: Icon(Icons.open_in_new, color: Colors.white, size: 16),
-                            ),
-                          Flexible(
-                            child: Text(
-                              _packages[_selectedIndex].accessRevoked
-                                  ? 'Revoked'
-                                  : _packages[_selectedIndex].isPurchased
-                                      ? 'Go to Content'
-                                      : WebStoreLauncher.shouldUseWebStore
-                                          ? 'Learn More'
-                                          : ('Learn More'),
-                              style: TextStyle(
-                                fontFamily: 'Poppins',
-                                fontSize: isTablet ? 20 : 16,
-                                fontWeight: FontWeight.w600,
-                                color: Colors.white,
+                        child: Center(
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (!owned && WebStoreLauncher.shouldUseWebStore)
+                                const Padding(
+                                  padding: EdgeInsets.only(right: 6),
+                                  child: Icon(Icons.open_in_new, color: Colors.white, size: 16),
+                                ),
+                              Flexible(
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Text(
+                                    label,
+                                    maxLines: 1,
+                                    style: TextStyle(
+                                      fontFamily: 'Poppins',
+                                      fontSize: isTablet ? 20 : 16,
+                                      fontWeight: FontWeight.w600,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ),
                               ),
-                              overflow: TextOverflow.ellipsis,
-                            ),
+                            ],
                           ),
-                        ],
+                        ),
                       ),
                     ),
-                  ),
-                ),
+                  );
+                }),
               ],
             ),
           ),
@@ -448,12 +460,13 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
     final selectedBorderColor = isDark ? const Color(0xFF00BEFA) : const Color(0xFF1847A2);
     final featureTextColor = isDark ? AppColors.darkTextPrimary : const Color(0xFF333333);
     final dividerColor = isDark ? AppColors.darkDivider : const Color(0xFFEEEEEE);
-    final gradientColors = _getGradientColors(package.type, isDark);
+    final gradientColors = _getGradientColors(package.typeSlug, isDark);
     final hasTiers = package.hasTiers && package.tiers != null && package.tiers!.isNotEmpty;
     final displayPrice = hasTiers
         ? package.startingPrice ?? package.tiers!.first.effectivePrice
         : (package.isOnSale && package.salePrice != null ? package.salePrice! : package.price);
     final discount = hasTiers ? 0 : _calculateDiscount(displayPrice, package.originalPrice);
+    final planLengths = _planLengths(package);
 
     return GestureDetector(
       onTap: () => _selectPackage(index),
@@ -505,7 +518,7 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
                     ),
                     child: Center(
                       child: Icon(
-                        _getPackageIcon(package.type),
+                        _getPackageIcon(package.typeSlug),
                         size: isTablet ? 32 : 26,
                         color: Colors.white,
                       ),
@@ -541,33 +554,9 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
                       ],
                     ),
                   ),
-                  // Badges
-                  if (package.accessRevoked)
-                    Container(
-                      padding: EdgeInsets.symmetric(horizontal: isTablet ? 13 : 10, vertical: isTablet ? 7 : 5),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFE53935),
-                        borderRadius: BorderRadius.circular(20),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.block, color: Colors.white, size: isTablet ? 15 : 12),
-                          SizedBox(width: isTablet ? 6 : 4),
-                          Text(
-                            'REVOKED',
-                            style: TextStyle(
-                              fontFamily: 'Poppins',
-                              fontSize: isTablet ? 13 : 10,
-                              fontWeight: FontWeight.w700,
-                              color: Colors.white,
-                              letterSpacing: 0.5,
-                            ),
-                          ),
-                        ],
-                      ),
-                    )
-                  else if (package.isPurchased)
+                  // Badges. Earlier access that ended gets no badge: the
+                  // card is an ordinary one.
+                  if (package.isPurchased)
                     Container(
                       padding: EdgeInsets.symmetric(horizontal: isTablet ? 13 : 10, vertical: isTablet ? 7 : 5),
                       decoration: BoxDecoration(
@@ -673,7 +662,7 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
                       ),
                     ))
                   else
-                    ..._getDefaultFeatures(package.type).map((feature) => Padding(
+                    ..._getDefaultFeatures(package.typeSlug).map((feature) => Padding(
                       padding: EdgeInsets.only(bottom: isTablet ? 13 : 10),
                       child: Row(
                         children: [
@@ -712,48 +701,24 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
                   Divider(color: dividerColor, height: 1),
                   SizedBox(height: isTablet ? 20 : 16),
 
-                  // Price Row
+                  // Plan length row (the iOS app shows no prices).
                   Row(
-                    crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
-                      if (hasTiers) ...[
-                        Text(
-                          'From ',
+                      Icon(Icons.schedule_outlined, size: isTablet ? 20 : 18, color: textColor.withValues(alpha: 0.55)),
+                      SizedBox(width: isTablet ? 10 : 8),
+                      Expanded(
+                        child: Text(
+                          planLengths.isEmpty ? 'See plans on the web store' : planLengths,
                           style: TextStyle(
                             fontFamily: 'Poppins',
                             fontSize: isTablet ? 17 : 14,
-                            fontWeight: FontWeight.w400,
-                            color: textColor.withValues(alpha: 0.5),
+                            fontWeight: FontWeight.w500,
+                            color: textColor.withValues(alpha: 0.7),
                           ),
-                        ),
-                      ],
-                      Text(
-                        _formatPrice(displayPrice),
-                        style: TextStyle(
-                          fontFamily: 'Poppins',
-                          fontSize: isTablet ? 35 : 28,
-                          fontWeight: FontWeight.w400,
-                          color: isDark ? gradientColors[1] : gradientColors[0],
                         ),
                       ),
-                      if (!hasTiers && package.originalPrice != null && package.originalPrice! > displayPrice) ...[
-                        SizedBox(width: isTablet ? 10 : 8),
-                        Padding(
-                          padding: EdgeInsets.only(bottom: isTablet ? 6 : 4),
-                          child: Text(
-                            _formatPrice(package.originalPrice!),
-                            style: TextStyle(
-                              fontFamily: 'Poppins',
-                              fontSize: isTablet ? 20 : 16,
-                              fontWeight: FontWeight.w400,
-                              color: textColor.withValues(alpha: 0.4),
-                              decoration: TextDecoration.lineThrough,
-                            ),
-                          ),
-                        ),
-                      ],
                       if (discount > 0) ...[
-                        SizedBox(width: isTablet ? 16 : 12),
+                        const SizedBox(width: 8),
                         Container(
                           padding: EdgeInsets.symmetric(horizontal: isTablet ? 13 : 10, vertical: isTablet ? 6 : 4),
                           decoration: BoxDecoration(
@@ -771,30 +736,18 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
                           ),
                         ),
                       ],
-                      const Spacer(),
-                      if (hasTiers) ...[
-                        Text(
-                          '${_formatDuration(package.tiers!.first.durationDays)} - ${_formatDuration(package.tiers!.last.durationDays)}',
-                          style: TextStyle(
-                            fontFamily: 'Poppins',
-                            fontSize: isTablet ? 15 : 12,
-                            fontWeight: FontWeight.w400,
-                            color: textColor.withValues(alpha: 0.5),
-                          ),
-                        ),
-                      ] else if (package.durationDays != null) ...[
-                        Text(
-                          '/ ${_formatDuration(package.durationDays)}',
-                          style: TextStyle(
-                            fontFamily: 'Poppins',
-                            fontSize: isTablet ? 17 : 14,
-                            fontWeight: FontWeight.w400,
-                            color: textColor.withValues(alpha: 0.5),
-                          ),
-                        ),
-                      ],
                     ],
                   ),
+
+                  // Earlier access that ended: one quiet line, nothing else.
+                  if (package.earlierAccessNote != null) ...[
+                    SizedBox(height: isTablet ? 14 : 12),
+                    EarlierAccessNote(
+                      note: package.earlierAccessNote!,
+                      isDark: isDark,
+                      isTablet: isTablet,
+                    ),
+                  ],
 
                   // Selection indicator
                   if (isSelected) ...[
@@ -814,13 +767,17 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
                             color: isDark ? const Color(0xFF00BEFA) : const Color(0xFF1847A2),
                           ),
                           SizedBox(width: isTablet ? 10 : 8),
-                          Text(
-                            'Selected Package',
-                            style: TextStyle(
-                              fontFamily: 'Poppins',
-                              fontSize: isTablet ? 17 : 14,
-                              fontWeight: FontWeight.w500,
-                              color: isDark ? const Color(0xFF00BEFA) : const Color(0xFF1847A2),
+                          Flexible(
+                            child: Text(
+                              'Selected Package',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontFamily: 'Poppins',
+                                fontSize: isTablet ? 17 : 14,
+                                fontWeight: FontWeight.w500,
+                                color: isDark ? const Color(0xFF00BEFA) : const Color(0xFF1847A2),
+                              ),
                             ),
                           ),
                         ],
@@ -836,13 +793,21 @@ class _AllPackagesScreenState extends State<AllPackagesScreen>
     );
   }
 
-  List<String> _getDefaultFeatures(String? type) {
-    if (type == 'Practical') {
+  List<String> _getDefaultFeatures(String? typeSlug) {
+    if (typeSlug == PackageTypeSlug.practical) {
       return [
         'Practical Demonstrations',
         'Live Sessions',
         'Lab Techniques',
         'Expert Support',
+      ];
+    }
+    if (typeSlug == PackageTypeSlug.combo) {
+      // Only when the admin left `features` blank; never claims contents.
+      return [
+        'Several packages in one purchase',
+        'One plan covers everything included',
+        'Best Value Bundle',
       ];
     }
     return [

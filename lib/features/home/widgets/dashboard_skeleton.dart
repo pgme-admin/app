@@ -10,6 +10,8 @@ class DashboardSkeleton extends StatelessWidget {
   Widget build(BuildContext context) {
     final topPadding = MediaQuery.of(context).padding.top;
     final isTablet = ResponsiveHelper.isTablet(context);
+    // Same section rhythm as the home screen (HomeTokens.sectionGap).
+    final gap = isTablet ? 40.0 : 32.0;
 
     return SingleChildScrollView(
       physics: const NeverScrollableScrollPhysics(),
@@ -22,24 +24,29 @@ class DashboardSkeleton extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               // Header Skeleton
-              _buildHeaderSkeleton(topPadding, isTablet),
+              _buildHeaderSkeleton(context, topPadding, isTablet),
 
-              SizedBox(height: isTablet ? 32 : 25),
+              SizedBox(height: isTablet ? 40 : 25),
 
-              // Live Class Banner Skeleton
+              // Promo banner (or the Live now card) at the top
               _buildLiveClassSkeleton(context, isTablet),
 
-              SizedBox(height: isTablet ? 30 : 24),
-
-              // Subject Badge Skeleton
-              _buildSubjectBadgeSkeleton(context, isTablet),
-
-              SizedBox(height: isTablet ? 30 : 24),
+              SizedBox(height: gap),
 
               // For You Section Skeleton
               _buildForYouSkeleton(context, isTablet),
 
-              SizedBox(height: isTablet ? 30 : 24),
+              SizedBox(height: gap),
+
+              // Packages: header with "See all packages", one card
+              _buildPackagesSkeleton(context, isTablet),
+
+              SizedBox(height: gap),
+
+              // Shortcuts row (E-Books, Workshops, All Packages)
+              _buildShortcutsSkeleton(context, isTablet),
+
+              SizedBox(height: gap),
 
               // Faculty Section Skeleton
               _buildFacultySkeleton(context, isTablet),
@@ -52,17 +59,20 @@ class DashboardSkeleton extends StatelessWidget {
     );
   }
 
-  Widget _buildHeaderSkeleton(double topPadding, bool isTablet) {
+  Widget _buildHeaderSkeleton(BuildContext context, double topPadding, bool isTablet) {
     return Padding(
       padding: EdgeInsets.only(
-        top: topPadding + (isTablet ? 20 : 16),
-        left: isTablet ? 32 : 23,
+        top: topPadding + 20,
+        left: isTablet ? 32 : 16,
         right: isTablet ? 32 : 16,
       ),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
+          // Profile icon
+          ShimmerSkeleton.circle(size: isTablet ? 38 : 30),
+          SizedBox(width: isTablet ? 16 : 10),
           // Hello text and subtitle
           Expanded(
             child: Column(
@@ -82,16 +92,16 @@ class DashboardSkeleton extends StatelessWidget {
               ],
             ),
           ),
-          // Get Help Button and Notification
+          // Theme toggle and notifications
           Row(
             children: [
               ShimmerSkeleton(
-                width: isTablet ? 130 : 103,
-                height: isTablet ? 40 : 31,
-                borderRadius: 30,
+                width: isTablet ? 66 : 54,
+                height: isTablet ? 30 : 26,
+                borderRadius: 44,
               ),
-              SizedBox(width: isTablet ? 16 : 12),
-              ShimmerSkeleton.circle(size: isTablet ? 32 : 24),
+              const SizedBox(width: 8),
+              ShimmerSkeleton.circle(size: ResponsiveHelper.actionButtonSize(context)),
             ],
           ),
         ],
@@ -132,15 +142,54 @@ class DashboardSkeleton extends StatelessWidget {
     );
   }
 
-  Widget _buildSubjectBadgeSkeleton(BuildContext context, bool isTablet) {
+  Widget _buildPackagesSkeleton(BuildContext context, bool isTablet) {
+    final hPad = isTablet ? ResponsiveHelper.horizontalPadding(context) : 16.0;
     return Padding(
-      padding: EdgeInsets.symmetric(
-        horizontal: isTablet ? ResponsiveHelper.horizontalPadding(context) : 16,
+      padding: EdgeInsets.symmetric(horizontal: hPad),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              ShimmerSkeleton(width: isTablet ? 130 : 100, height: isTablet ? 30 : 24, borderRadius: 6),
+              ShimmerSkeleton(width: isTablet ? 150 : 110, height: isTablet ? 20 : 16, borderRadius: 4),
+            ],
+          ),
+          const SizedBox(height: 16),
+          // Banner (16:9 until the real one loads), name, line, Enroll.
+          LayoutBuilder(
+            builder: (context, c) => ShimmerSkeleton(
+              width: double.infinity,
+              height: c.maxWidth * 9 / 16,
+              borderRadius: isTablet ? 24 : 16,
+            ),
+          ),
+          const SizedBox(height: 16),
+          ShimmerSkeleton(width: isTablet ? 280 : 200, height: isTablet ? 22 : 18, borderRadius: 4),
+          const SizedBox(height: 8),
+          ShimmerSkeleton(width: isTablet ? 160 : 120, height: isTablet ? 16 : 12, borderRadius: 4),
+          const SizedBox(height: 16),
+          ShimmerSkeleton(width: double.infinity, height: isTablet ? 52 : 48, borderRadius: 12),
+        ],
       ),
-      child: ShimmerSkeleton(
-        width: isTablet ? 160 : 120,
-        height: isTablet ? 48 : 36,
-        borderRadius: isTablet ? 24 : 20,
+    );
+  }
+
+  Widget _buildShortcutsSkeleton(BuildContext context, bool isTablet) {
+    final hPad = isTablet ? ResponsiveHelper.horizontalPadding(context) : 16.0;
+    final gap = isTablet ? 24.0 : 16.0;
+    return Padding(
+      padding: EdgeInsets.symmetric(horizontal: hPad),
+      child: Row(
+        children: [
+          for (var i = 0; i < 3; i++) ...[
+            if (i > 0) SizedBox(width: gap),
+            Expanded(
+              child: ShimmerSkeleton(width: double.infinity, height: isTablet ? 112 : 96, borderRadius: 16),
+            ),
+          ],
+        ],
       ),
     );
   }
@@ -154,22 +203,16 @@ class DashboardSkeleton extends StatelessWidget {
             horizontal: isTablet ? ResponsiveHelper.horizontalPadding(context) : 16,
           ),
           child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               ShimmerSkeleton(
                 width: isTablet ? 110 : 80,
-                height: isTablet ? 32 : 24,
+                height: isTablet ? 30 : 24,
                 borderRadius: isTablet ? 8 : 6,
-              ),
-              ShimmerSkeleton(
-                width: isTablet ? 90 : 70,
-                height: isTablet ? 22 : 16,
-                borderRadius: isTablet ? 6 : 4,
               ),
             ],
           ),
         ),
-        SizedBox(height: isTablet ? 20 : 16),
+        SizedBox(height: isTablet ? 16 : 12),
 
         // Content Cards
         Padding(
@@ -182,8 +225,8 @@ class DashboardSkeleton extends StatelessWidget {
               const gap = 9.0;
               final resumeCardWidth = (availableWidth - gap) * 0.49;
               final rightColumnWidth = (availableWidth - gap) * 0.51;
-              final cardHeight = isTablet ? 420.0 : 281.0;
-              final rightCardHeight = isTablet ? 205.5 : 136.0;
+              final cardHeight = ResponsiveHelper.forYouCardHeight(context);
+              final rightCardHeight = (cardHeight - gap) / 2;
 
               return Row(
                 crossAxisAlignment: CrossAxisAlignment.start,

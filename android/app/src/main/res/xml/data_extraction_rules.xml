@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ cloud backup and device-to-device transfer. Downloaded lessons
+     (paid videos, PDFs, EPUBs) stay on this phone; everything else keeps the
+     default behaviour. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="app_flutter/pgme_downloads/" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="app_flutter/pgme_downloads/" />
+    </device-transfer>
+</data-extraction-rules>

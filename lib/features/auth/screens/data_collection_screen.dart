@@ -3,12 +3,21 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
+import 'package:pgme/core/models/profile_field_rules.dart';
+import 'package:pgme/core/services/profile_fields_service.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
 import 'package:pgme/features/auth/providers/auth_provider.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
+import 'package:pgme/core/widgets/tappable.dart';
 
+/// The profile a student fills in once, at the first sign-in. Which details
+/// it asks, and which are required, come from the server (admin: Settings >
+/// Student Profile Fields); without them it asks everything, as before.
 class DataCollectionScreen extends StatefulWidget {
-  const DataCollectionScreen({super.key});
+  const DataCollectionScreen({super.key, this.loadRules});
+
+  /// Where the rules come from (tests); the server by default.
+  final Future<ProfileFieldRules> Function()? loadRules;
 
   @override
   State<DataCollectionScreen> createState() => _DataCollectionScreenState();
@@ -29,6 +38,9 @@ class _DataCollectionScreenState extends State<DataCollectionScreen> {
   String? _selectedGender;
   bool _isLoading = false;
 
+  /// Null until the rules arrive (the fields wait for them, so nothing jumps).
+  ProfileFieldRules? _rules;
+
   // Colors
   static const Color _darkBlue = Color(0xFF0000D1);
   static const Color _labelColor = Color(0xFF78828A);
@@ -39,6 +51,18 @@ class _DataCollectionScreenState extends State<DataCollectionScreen> {
   @override
   void initState() {
     super.initState();
+    _rules = ProfileFieldsService().cached;
+    _loadRules();
+  }
+
+  Future<void> _loadRules() async {
+    ProfileFieldRules rules;
+    try {
+      rules = await (widget.loadRules ?? () => ProfileFieldsService().getRules())();
+    } catch (_) {
+      rules = ProfileFieldRules.fallback();
+    }
+    if (mounted) setState(() => _rules = rules);
   }
 
   @override
@@ -54,6 +78,21 @@ class _DataCollectionScreenState extends State<DataCollectionScreen> {
     _designationController.dispose();
     super.dispose();
   }
+
+  /// Anything typed or picked on the form, which Back would drop.
+  bool _hasSignUpInput() =>
+      _selectedDob != null ||
+      _selectedGender != null ||
+      [
+        _firstNameController,
+        _lastNameController,
+        _emailController,
+        _addressController,
+        _ugCollegeController,
+        _pgCollegeController,
+        _organisationController,
+        _designationController,
+      ].any((c) => c.text.trim().isNotEmpty);
 
   void _showSuccessDialog() {
     final isTablet = ResponsiveHelper.isTablet(context);
@@ -207,37 +246,35 @@ class _DataCollectionScreenState extends State<DataCollectionScreen> {
   }
 
   Future<void> _submitData() async {
-    if (!_formKey.currentState!.validate()) {
-      debugPrint('Form validation failed');
+    // Every required detail that is empty, named (the field errors on this
+    // screen have no visible text, so a silent refusal told the student
+    // nothing). The server checks the same rules.
+    final rules = _rules ?? ProfileFieldRules.fallback();
+    final errors = <String>[
+      if (_firstNameController.text.trim().isEmpty) 'First Name',
+      if (_lastNameController.text.trim().isEmpty) 'Last Name',
+      if (_emailController.text.trim().isEmpty) 'E-mail',
+      ...rules.missingRequired({
+        'date_of_birth': _selectedDob == null ? null : _dobController.text,
+        'gender': _selectedGender,
+        'address': _addressController.text,
+        'ug_college': _ugCollegeController.text,
+        'pg_college': _pgCollegeController.text,
+        'affiliated_organisation': _organisationController.text,
+        'current_designation': _designationController.text,
+      }),
+    ];
+
+    if (errors.isNotEmpty) {
+      _formKey.currentState?.validate();
+      showAppDialog(context, message: 'Please fill in: ${errors.join(', ')}');
       return;
     }
 
-    // Validate fields not covered by form validators
-    final errors = <String>[];
-    if (_selectedDob == null) {
-      errors.add('Date of Birth');
-    }
-    if (_selectedGender == null) {
-      errors.add('Gender');
-    }
-    if (_addressController.text.trim().isEmpty) {
-      errors.add('Address');
-    }
-    if (_ugCollegeController.text.trim().isEmpty) {
-      errors.add('UG College');
-    }
-    if (_pgCollegeController.text.trim().isEmpty) {
-      errors.add('PG College');
-    }
-    if (_organisationController.text.trim().isEmpty) {
-      errors.add('Affiliated Organisation');
-    }
-    if (_designationController.text.trim().isEmpty) {
-      errors.add('Current Designation');
-    }
-
-    if (errors.isNotEmpty) {
-      showAppDialog(context, message: 'Please fill in: ${errors.join(', ')}');
+    // What is left for the field validators: the email's format.
+    if (!_formKey.currentState!.validate()) {
+      debugPrint('Form validation failed');
+      showAppDialog(context, message: 'Please enter a valid email address');
       return;
     }
 
@@ -246,17 +283,19 @@ class _DataCollectionScreenState extends State<DataCollectionScreen> {
     try {
       final provider = context.read<AuthProvider>();
 
+      // Only what is asked (an empty optional detail is not sent).
+      String? asked(String key, String? value) => rules.isAsked(key) ? value : null;
       debugPrint('Submitting profile data...');
       await provider.updateProfile(
         name: '${_firstNameController.text.trim()} ${_lastNameController.text.trim()}',
         email: _emailController.text.trim(),
-        dateOfBirth: DateFormat('yyyy-MM-dd').format(_selectedDob!),
-        gender: _selectedGender!.toLowerCase(),
-        address: _addressController.text.trim(),
-        ugCollege: _ugCollegeController.text.trim(),
-        pgCollege: _pgCollegeController.text.trim(),
-        affiliatedOrganisation: _organisationController.text.trim(),
-        currentDesignation: _designationController.text.trim(),
+        dateOfBirth: asked('date_of_birth', _selectedDob == null ? null : DateFormat('yyyy-MM-dd').format(_selectedDob!)),
+        gender: asked('gender', _selectedGender?.toLowerCase()),
+        address: asked('address', _addressController.text.trim()),
+        ugCollege: asked('ug_college', _ugCollegeController.text.trim()),
+        pgCollege: asked('pg_college', _pgCollegeController.text.trim()),
+        affiliatedOrganisation: asked('affiliated_organisation', _organisationController.text.trim()),
+        currentDesignation: asked('current_designation', _designationController.text.trim()),
       );
 
       debugPrint('Profile updated successfully, showing dialog');
@@ -272,6 +311,38 @@ class _DataCollectionScreenState extends State<DataCollectionScreen> {
       }
     }
   }
+
+  /// A field's label with its marker: " *" when required, "(optional)" when not.
+  Widget _fieldLabel(String label, ProfileFieldRule rule, double labelSize) {
+    final style = TextStyle(
+      fontFamily: 'Poppins',
+      fontSize: labelSize,
+      fontWeight: FontWeight.w500,
+      height: 1.57,
+      letterSpacing: 0.07,
+      color: Colors.white,
+    );
+    return Text.rich(
+      TextSpan(
+        text: label,
+        children: [
+          if (rule == ProfileFieldRule.required)
+            const TextSpan(text: ' *', style: TextStyle(color: Color(0xFF00C2FF))),
+          if (rule == ProfileFieldRule.optional)
+            TextSpan(
+              text: ' (optional)',
+              style: TextStyle(fontWeight: FontWeight.w400, color: Colors.white.withValues(alpha: 0.75)),
+            ),
+        ],
+      ),
+      style: style,
+    );
+  }
+
+  /// "Required" when the rule says so and nothing was typed.
+  String? Function(String?)? _ruleValidator(ProfileFieldRule rule) => rule == ProfileFieldRule.required
+      ? (value) => (value == null || value.trim().isEmpty) ? 'Required' : null
+      : null;
 
   Widget _buildTextField({
     required String label,
@@ -289,6 +360,7 @@ class _DataCollectionScreenState extends State<DataCollectionScreen> {
     int maxLines = 1,
     Widget? trailingWidget,
     FocusNode? focusNode,
+    ProfileFieldRule rule = ProfileFieldRule.required,
   }) {
     final border = OutlineInputBorder(
       borderRadius: BorderRadius.circular(fieldRadius),
@@ -300,17 +372,7 @@ class _DataCollectionScreenState extends State<DataCollectionScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            label,
-            style: TextStyle(
-              fontFamily: 'Poppins',
-              fontSize: labelSize,
-              fontWeight: FontWeight.w500,
-              height: 1.57,
-              letterSpacing: 0.07,
-              color: Colors.white,
-            ),
-          ),
+          _fieldLabel(label, rule, labelSize),
           SizedBox(height: isTablet ? 10 : 8),
           SizedBox(
             height: maxLines > 1 ? null : fieldHeight,
@@ -363,23 +425,15 @@ class _DataCollectionScreenState extends State<DataCollectionScreen> {
     required double inputSize,
     required double hintSize,
     required double fieldRadius,
+    String label = 'Gender',
+    ProfileFieldRule rule = ProfileFieldRule.required,
   }) {
     return SizedBox(
       width: fieldWidth,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            'Gender',
-            style: TextStyle(
-              fontFamily: 'Poppins',
-              fontSize: labelSize,
-              fontWeight: FontWeight.w500,
-              height: 1.57,
-              letterSpacing: 0.07,
-              color: Colors.white,
-            ),
-          ),
+          _fieldLabel(label, rule, labelSize),
           SizedBox(height: isTablet ? 10 : 8),
           Container(
             height: fieldHeight,
@@ -510,7 +564,6 @@ class _DataCollectionScreenState extends State<DataCollectionScreen> {
     final inputSize = isTablet ? 18.0 : 16.0;
     final hintSize = isTablet ? 16.0 : 14.0;
     final backBtnSize = isTablet ? 52.0 : 48.0;
-    final backIconSize = isTablet ? 28.0 : 24.0;
     final signUpTitleSize = isTablet ? 32.0 : 28.0;
     final completeTitleSize = isTablet ? 28.0 : 24.0;
     final completeSubSize = isTablet ? 16.0 : 14.0;
@@ -520,8 +573,26 @@ class _DataCollectionScreenState extends State<DataCollectionScreen> {
     final submitBtnRadius = isTablet ? 32.0 : 24.0;
     final fieldGap = isTablet ? 20.0 : 16.0;
     final hPadding = isTablet ? 32.0 : 24.0;
+    final rules = _rules;
 
-    return Scaffold(
+    // Back (button, Android, never a swipe: nothing is under this screen)
+    // always goes to the phone number screen, asking first when the form
+    // has something in it.
+    return UnsavedChangesGuard(
+      interceptAlways: true,
+      hasChanges: _hasSignUpInput,
+      listenable: Listenable.merge([
+        _firstNameController,
+        _lastNameController,
+        _emailController,
+        _addressController,
+        _ugCollegeController,
+        _pgCollegeController,
+        _organisationController,
+        _designationController,
+      ]),
+      onLeave: (context) => context.go('/login'),
+      child: Scaffold(
       body: Container(
         width: double.infinity,
         height: double.infinity,
@@ -544,25 +615,10 @@ class _DataCollectionScreenState extends State<DataCollectionScreen> {
                     // Back button and title row
                     Row(
                       children: [
-                        // Back button
-                        GestureDetector(
-                          onTap: () => context.go('/login'),
-                          child: Container(
-                            width: backBtnSize,
-                            height: backBtnSize,
-                            decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.2),
-                              shape: BoxShape.circle,
-                            ),
-                            child: Center(
-                              child: Icon(
-                                Icons.arrow_back,
-                                size: backIconSize,
-                                color: Colors.white,
-                              ),
-                            ),
-                          ),
-                        ),
+                        // Back button: to the phone number screen, through
+                        // the guard below (asks first when something was
+                        // typed), the same as Android's Back.
+                        AppBackButton(color: Colors.white, height: backBtnSize),
                         Expanded(
                           child: Center(
                             child: Text(
@@ -579,7 +635,7 @@ class _DataCollectionScreenState extends State<DataCollectionScreen> {
                           ),
                         ),
                         // Spacer to balance
-                        SizedBox(width: backBtnSize),
+                        const SizedBox(width: AppBackButton.defaultBoxSize),
                       ],
                     ),
 
@@ -623,380 +679,373 @@ class _DataCollectionScreenState extends State<DataCollectionScreen> {
 
                     SizedBox(height: isTablet ? 24 : 32),
 
-                    // First Name
-                    Center(
-                      child: _buildTextField(
-                        label: 'First Name',
-                        hint: 'Enter your first name',
-                        controller: _firstNameController,
-                        isTablet: isTablet,
-                        fieldWidth: fieldWidth,
-                        fieldHeight: fieldHeight,
-                        labelSize: labelSize,
-                        inputSize: inputSize,
-                        hintSize: hintSize,
-                        fieldRadius: fieldRadius,
-                        validator: (value) {
-                          if (value == null || value.trim().isEmpty) {
-                            return 'Required';
-                          }
-                          return null;
-                        },
-                      ),
-                    ),
-
-                    SizedBox(height: fieldGap),
-
-                    // Last Name
-                    Center(
-                      child: _buildTextField(
-                        label: 'Last Name',
-                        hint: 'Enter your last name',
-                        controller: _lastNameController,
-                        isTablet: isTablet,
-                        fieldWidth: fieldWidth,
-                        fieldHeight: fieldHeight,
-                        labelSize: labelSize,
-                        inputSize: inputSize,
-                        hintSize: hintSize,
-                        fieldRadius: fieldRadius,
-                        validator: (value) {
-                          if (value == null || value.trim().isEmpty) {
-                            return 'Required';
-                          }
-                          return null;
-                        },
-                      ),
-                    ),
-
-                    SizedBox(height: fieldGap),
-
-                    // E-mail
-                    Center(
-                      child: _buildTextField(
-                        label: 'E-mail',
-                        hint: 'Enter your email',
-                        controller: _emailController,
-                        isTablet: isTablet,
-                        fieldWidth: fieldWidth,
-                        fieldHeight: fieldHeight,
-                        labelSize: labelSize,
-                        inputSize: inputSize,
-                        hintSize: hintSize,
-                        fieldRadius: fieldRadius,
-                        keyboardType: TextInputType.emailAddress,
-                        validator: (value) {
-                          if (value == null || value.trim().isEmpty) {
-                            return 'Required';
-                          }
-                          if (!RegExp(r'^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$').hasMatch(value)) {
-                            return 'Invalid email';
-                          }
-                          return null;
-                        },
-                      ),
-                    ),
-
-                    SizedBox(height: fieldGap),
-
-                    // Date of Birth
-                    Center(
-                      child: SizedBox(
-                        width: fieldWidth,
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              'Date of Birth',
-                              style: TextStyle(
-                                fontFamily: 'Poppins',
-                                fontSize: labelSize,
-                                fontWeight: FontWeight.w500,
-                                height: 1.57,
-                                letterSpacing: 0.07,
-                                color: Colors.white,
+                    if (rules == null)
+                      // The rules are on their way: no field jumps in or out later.
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 48),
+                        child: Center(
+                          child: Semantics(
+                            label: 'Loading the form',
+                            child: const SizedBox(
+                              width: 28,
+                              height: 28,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2.5,
+                                valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
                               ),
                             ),
-                            SizedBox(height: isTablet ? 10 : 8),
-                            GestureDetector(
-                              onTap: _pickDateOfBirth,
-                              child: AbsorbPointer(
-                                child: SizedBox(
-                                  height: fieldHeight,
-                                  child: TextFormField(
-                                    controller: _dobController,
-                                    style: TextStyle(
-                                      fontFamily: 'Poppins',
-                                      fontSize: inputSize,
-                                      fontWeight: FontWeight.w400,
-                                      color: const Color(0xFF333333),
-                                    ),
-                                    decoration: InputDecoration(
-                                      hintText: 'DD/MM/YYYY',
-                                      hintStyle: TextStyle(
-                                        fontFamily: 'Poppins',
-                                        fontSize: hintSize,
-                                        fontWeight: FontWeight.w400,
-                                        color: _hintColor,
-                                      ),
-                                      filled: true,
-                                      fillColor: Colors.white,
-                                      border: OutlineInputBorder(
-                                        borderRadius: BorderRadius.circular(fieldRadius),
-                                        borderSide: BorderSide.none,
-                                      ),
-                                      enabledBorder: OutlineInputBorder(
-                                        borderRadius: BorderRadius.circular(fieldRadius),
-                                        borderSide: BorderSide.none,
-                                      ),
-                                      focusedBorder: OutlineInputBorder(
-                                        borderRadius: BorderRadius.circular(fieldRadius),
-                                        borderSide: BorderSide.none,
-                                      ),
-                                      contentPadding: EdgeInsets.symmetric(
-                                        horizontal: isTablet ? 22 : 16,
-                                        vertical: isTablet ? 18 : 14,
-                                      ),
-                                      suffixIcon: Padding(
-                                        padding: EdgeInsets.only(right: isTablet ? 24 : 12),
-                                        child: Icon(
-                                          Icons.calendar_today_outlined,
-                                          color: _hintColor,
-                                          size: isTablet ? 20 : 18,
-                                        ),
-                                      ),
-                                      suffixIconConstraints: BoxConstraints(
-                                        minHeight: isTablet ? 20 : 18,
-                                        minWidth: isTablet ? 20 : 18,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
+                          ),
+                        ),
+                      )
+                    else ...[
+                      // First Name
+                      Center(
+                        child: _buildTextField(
+                          label: 'First Name',
+                          hint: 'Enter your first name',
+                          controller: _firstNameController,
+                          isTablet: isTablet,
+                          fieldWidth: fieldWidth,
+                          fieldHeight: fieldHeight,
+                          labelSize: labelSize,
+                          inputSize: inputSize,
+                          hintSize: hintSize,
+                          fieldRadius: fieldRadius,
+                          validator: (value) {
+                            if (value == null || value.trim().isEmpty) {
+                              return 'Required';
+                            }
+                            return null;
+                          },
                         ),
                       ),
-                    ),
 
-                    SizedBox(height: fieldGap),
+                      SizedBox(height: fieldGap),
 
-                    // Gender
-                    Center(
-                      child: _buildGenderSelector(
-                        isTablet: isTablet,
-                        fieldWidth: fieldWidth,
-                        fieldHeight: fieldHeight,
-                        labelSize: labelSize,
-                        inputSize: inputSize,
-                        hintSize: hintSize,
-                        fieldRadius: fieldRadius,
+                      // Last Name
+                      Center(
+                        child: _buildTextField(
+                          label: 'Last Name',
+                          hint: 'Enter your last name',
+                          controller: _lastNameController,
+                          isTablet: isTablet,
+                          fieldWidth: fieldWidth,
+                          fieldHeight: fieldHeight,
+                          labelSize: labelSize,
+                          inputSize: inputSize,
+                          hintSize: hintSize,
+                          fieldRadius: fieldRadius,
+                          validator: (value) {
+                            if (value == null || value.trim().isEmpty) {
+                              return 'Required';
+                            }
+                            return null;
+                          },
+                        ),
                       ),
-                    ),
 
-                    SizedBox(height: fieldGap),
+                      SizedBox(height: fieldGap),
 
-                    // Address (tap to open map picker)
-                    Center(
-                      child: GestureDetector(
-                        onTap: _openMapPicker,
-                        child: SizedBox(
-                          width: fieldWidth,
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                'Address',
-                                style: TextStyle(
-                                  fontFamily: 'Poppins',
-                                  fontSize: labelSize,
-                                  fontWeight: FontWeight.w500,
-                                  height: 1.57,
-                                  letterSpacing: 0.07,
-                                  color: Colors.white,
-                                ),
-                              ),
-                              SizedBox(height: isTablet ? 10 : 8),
-                              Container(
-                                height: fieldHeight,
-                                padding: EdgeInsets.symmetric(
-                                  horizontal: isTablet ? 16 : 12,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: Colors.white,
-                                  borderRadius: BorderRadius.circular(fieldRadius),
-                                  border: Border.all(
-                                    color: const Color(0xFFE0E0E0),
-                                  ),
-                                ),
-                                child: Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        _addressController.text.isEmpty
-                                            ? 'Tap to pick your address'
-                                            : _addressController.text,
+                      // E-mail
+                      Center(
+                        child: _buildTextField(
+                          label: 'E-mail',
+                          hint: 'Enter your email',
+                          controller: _emailController,
+                          isTablet: isTablet,
+                          fieldWidth: fieldWidth,
+                          fieldHeight: fieldHeight,
+                          labelSize: labelSize,
+                          inputSize: inputSize,
+                          hintSize: hintSize,
+                          fieldRadius: fieldRadius,
+                          keyboardType: TextInputType.emailAddress,
+                          validator: (value) {
+                            if (value == null || value.trim().isEmpty) {
+                              return 'Required';
+                            }
+                            if (!RegExp(r'^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$').hasMatch(value)) {
+                              return 'Invalid email';
+                            }
+                            return null;
+                          },
+                        ),
+                      ),
+
+                      if (rules.isAsked('date_of_birth')) ...[
+                        SizedBox(height: fieldGap),
+                        // Date of Birth
+                        Center(
+                          child: SizedBox(
+                            width: fieldWidth,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                _fieldLabel(rules.label('date_of_birth'), rules.ruleFor('date_of_birth'), labelSize),
+                                SizedBox(height: isTablet ? 10 : 8),
+                                GestureDetector(
+                                  onTap: _pickDateOfBirth,
+                                  child: AbsorbPointer(
+                                    child: SizedBox(
+                                      height: fieldHeight,
+                                      child: TextFormField(
+                                        controller: _dobController,
                                         style: TextStyle(
                                           fontFamily: 'Poppins',
                                           fontSize: inputSize,
-                                          color: _addressController.text.isEmpty
-                                              ? _hintColor
-                                              : Colors.black87,
+                                          fontWeight: FontWeight.w400,
+                                          color: const Color(0xFF333333),
                                         ),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
+                                        decoration: InputDecoration(
+                                          hintText: 'DD/MM/YYYY',
+                                          hintStyle: TextStyle(
+                                            fontFamily: 'Poppins',
+                                            fontSize: hintSize,
+                                            fontWeight: FontWeight.w400,
+                                            color: _hintColor,
+                                          ),
+                                          filled: true,
+                                          fillColor: Colors.white,
+                                          border: OutlineInputBorder(
+                                            borderRadius: BorderRadius.circular(fieldRadius),
+                                            borderSide: BorderSide.none,
+                                          ),
+                                          enabledBorder: OutlineInputBorder(
+                                            borderRadius: BorderRadius.circular(fieldRadius),
+                                            borderSide: BorderSide.none,
+                                          ),
+                                          focusedBorder: OutlineInputBorder(
+                                            borderRadius: BorderRadius.circular(fieldRadius),
+                                            borderSide: BorderSide.none,
+                                          ),
+                                          contentPadding: EdgeInsets.symmetric(
+                                            horizontal: isTablet ? 22 : 16,
+                                            vertical: isTablet ? 18 : 14,
+                                          ),
+                                          suffixIcon: Padding(
+                                            padding: EdgeInsets.only(right: isTablet ? 24 : 12),
+                                            child: Icon(
+                                              Icons.calendar_today_outlined,
+                                              color: _hintColor,
+                                              size: isTablet ? 20 : 18,
+                                            ),
+                                          ),
+                                          suffixIconConstraints: BoxConstraints(
+                                            minHeight: isTablet ? 20 : 18,
+                                            minWidth: isTablet ? 20 : 18,
+                                          ),
+                                        ),
                                       ),
                                     ),
-                                    Icon(
-                                      Icons.location_on_outlined,
-                                      size: isTablet ? 22 : 18,
-                                      color: const Color(0xFF0000C8),
-                                    ),
-                                  ],
+                                  ),
                                 ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-
-                    SizedBox(height: fieldGap),
-
-                    // UG College
-                    Center(
-                      child: _buildTextField(
-                        label: 'UG College',
-                        hint: 'Enter your UG college',
-                        controller: _ugCollegeController,
-                        isTablet: isTablet,
-                        fieldWidth: fieldWidth,
-                        fieldHeight: fieldHeight,
-                        labelSize: labelSize,
-                        inputSize: inputSize,
-                        hintSize: hintSize,
-                        fieldRadius: fieldRadius,
-                        validator: (value) {
-                          if (value == null || value.trim().isEmpty) {
-                            return 'Required';
-                          }
-                          return null;
-                        },
-                      ),
-                    ),
-
-                    SizedBox(height: fieldGap),
-
-                    // PG College
-                    Center(
-                      child: _buildTextField(
-                        label: 'PG College',
-                        hint: 'Enter your PG college',
-                        controller: _pgCollegeController,
-                        isTablet: isTablet,
-                        fieldWidth: fieldWidth,
-                        fieldHeight: fieldHeight,
-                        labelSize: labelSize,
-                        inputSize: inputSize,
-                        hintSize: hintSize,
-                        fieldRadius: fieldRadius,
-                        validator: (value) {
-                          if (value == null || value.trim().isEmpty) {
-                            return 'Required';
-                          }
-                          return null;
-                        },
-                      ),
-                    ),
-
-                    SizedBox(height: fieldGap),
-
-                    // Current Affiliated Organisation
-                    Center(
-                      child: _buildTextField(
-                        label: 'Current Affiliated Organisation',
-                        hint: 'Enter your organisation',
-                        controller: _organisationController,
-                        isTablet: isTablet,
-                        fieldWidth: fieldWidth,
-                        fieldHeight: fieldHeight,
-                        labelSize: labelSize,
-                        inputSize: inputSize,
-                        hintSize: hintSize,
-                        fieldRadius: fieldRadius,
-                        validator: (value) {
-                          if (value == null || value.trim().isEmpty) {
-                            return 'Required';
-                          }
-                          return null;
-                        },
-                      ),
-                    ),
-
-                    SizedBox(height: fieldGap),
-
-                    // Current Designation
-                    Center(
-                      child: _buildTextField(
-                        label: 'Current Designation',
-                        hint: 'Enter your designation',
-                        controller: _designationController,
-                        isTablet: isTablet,
-                        fieldWidth: fieldWidth,
-                        fieldHeight: fieldHeight,
-                        labelSize: labelSize,
-                        inputSize: inputSize,
-                        hintSize: hintSize,
-                        fieldRadius: fieldRadius,
-                        validator: (value) {
-                          if (value == null || value.trim().isEmpty) {
-                            return 'Required';
-                          }
-                          return null;
-                        },
-                      ),
-                    ),
-
-                    SizedBox(height: isTablet ? 40 : 32),
-
-                    // Sign Up Button
-                    Center(
-                      child: SizedBox(
-                        width: submitBtnWidth,
-                        height: submitBtnHeight,
-                        child: ElevatedButton(
-                          onPressed: _isLoading ? null : _submitData,
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: const Color(0xFF00C2FF),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(submitBtnRadius),
+                              ],
                             ),
-                            elevation: 0,
-                            padding: EdgeInsets.zero,
-                            alignment: Alignment.center,
                           ),
-                          child: _isLoading
-                              ? SizedBox(
-                                  width: isTablet ? 28 : 24,
-                                  height: isTablet ? 28 : 24,
-                                  child: const CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                    valueColor: AlwaysStoppedAnimation<Color>(Color(0xFF0000D1)),
+                        ),
+                      ],
+
+                      if (rules.isAsked('gender')) ...[
+                        SizedBox(height: fieldGap),
+                        // Gender
+                        Center(
+                          child: _buildGenderSelector(
+                            isTablet: isTablet,
+                            fieldWidth: fieldWidth,
+                            fieldHeight: fieldHeight,
+                            labelSize: labelSize,
+                            inputSize: inputSize,
+                            hintSize: hintSize,
+                            fieldRadius: fieldRadius,
+                            label: rules.label('gender'),
+                            rule: rules.ruleFor('gender'),
+                          ),
+                        ),
+                      ],
+
+                      if (rules.isAsked('address')) ...[
+                        SizedBox(height: fieldGap),
+                        // Address (tap to open map picker)
+                        Center(
+                          child: GestureDetector(
+                            onTap: _openMapPicker,
+                            child: SizedBox(
+                              width: fieldWidth,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  _fieldLabel(rules.label('address'), rules.ruleFor('address'), labelSize),
+                                  SizedBox(height: isTablet ? 10 : 8),
+                                  Container(
+                                    height: fieldHeight,
+                                    padding: EdgeInsets.symmetric(
+                                      horizontal: isTablet ? 16 : 12,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: Colors.white,
+                                      borderRadius: BorderRadius.circular(fieldRadius),
+                                      border: Border.all(
+                                        color: const Color(0xFFE0E0E0),
+                                      ),
+                                    ),
+                                    child: Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            _addressController.text.isEmpty
+                                                ? 'Tap to pick your address'
+                                                : _addressController.text,
+                                            style: TextStyle(
+                                              fontFamily: 'Poppins',
+                                              fontSize: inputSize,
+                                              color: _addressController.text.isEmpty
+                                                  ? _hintColor
+                                                  : Colors.black87,
+                                            ),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                        Icon(
+                                          Icons.location_on_outlined,
+                                          size: isTablet ? 22 : 18,
+                                          color: const Color(0xFF0000C8),
+                                        ),
+                                      ],
+                                    ),
                                   ),
-                                )
-                              : Text(
-                                  'Sign Up',
-                                  style: TextStyle(
-                                    fontFamily: 'Poppins',
-                                    fontSize: submitBtnFontSize,
-                                    fontWeight: FontWeight.w600,
-                                    height: 1.0,
-                                    color: const Color(0xFF0000D1),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+
+                      if (rules.isAsked('ug_college')) ...[
+                        SizedBox(height: fieldGap),
+                        // UG College
+                        Center(
+                          child: _buildTextField(
+                            label: rules.label('ug_college'),
+                            rule: rules.ruleFor('ug_college'),
+                            hint: 'Enter your UG college',
+                            controller: _ugCollegeController,
+                            isTablet: isTablet,
+                            fieldWidth: fieldWidth,
+                            fieldHeight: fieldHeight,
+                            labelSize: labelSize,
+                            inputSize: inputSize,
+                            hintSize: hintSize,
+                            fieldRadius: fieldRadius,
+                            validator: _ruleValidator(rules.ruleFor('ug_college')),
+                          ),
+                        ),
+                      ],
+
+                      if (rules.isAsked('pg_college')) ...[
+                        SizedBox(height: fieldGap),
+                        // PG College
+                        Center(
+                          child: _buildTextField(
+                            label: rules.label('pg_college'),
+                            rule: rules.ruleFor('pg_college'),
+                            hint: 'Enter your PG college',
+                            controller: _pgCollegeController,
+                            isTablet: isTablet,
+                            fieldWidth: fieldWidth,
+                            fieldHeight: fieldHeight,
+                            labelSize: labelSize,
+                            inputSize: inputSize,
+                            hintSize: hintSize,
+                            fieldRadius: fieldRadius,
+                            validator: _ruleValidator(rules.ruleFor('pg_college')),
+                          ),
+                        ),
+                      ],
+
+                      if (rules.isAsked('affiliated_organisation')) ...[
+                        SizedBox(height: fieldGap),
+                        // Current Affiliated Organisation
+                        Center(
+                          child: _buildTextField(
+                            label: rules.label('affiliated_organisation'),
+                            rule: rules.ruleFor('affiliated_organisation'),
+                            hint: 'Enter your organisation',
+                            controller: _organisationController,
+                            isTablet: isTablet,
+                            fieldWidth: fieldWidth,
+                            fieldHeight: fieldHeight,
+                            labelSize: labelSize,
+                            inputSize: inputSize,
+                            hintSize: hintSize,
+                            fieldRadius: fieldRadius,
+                            validator: _ruleValidator(rules.ruleFor('affiliated_organisation')),
+                          ),
+                        ),
+                      ],
+
+                      if (rules.isAsked('current_designation')) ...[
+                        SizedBox(height: fieldGap),
+                        // Current Designation
+                        Center(
+                          child: _buildTextField(
+                            label: rules.label('current_designation'),
+                            rule: rules.ruleFor('current_designation'),
+                            hint: 'Enter your designation',
+                            controller: _designationController,
+                            isTablet: isTablet,
+                            fieldWidth: fieldWidth,
+                            fieldHeight: fieldHeight,
+                            labelSize: labelSize,
+                            inputSize: inputSize,
+                            hintSize: hintSize,
+                            fieldRadius: fieldRadius,
+                            validator: _ruleValidator(rules.ruleFor('current_designation')),
+                          ),
+                        ),
+                      ],
+
+                      SizedBox(height: isTablet ? 40 : 32),
+
+                      // Sign Up Button
+                      Center(
+                        child: SizedBox(
+                          width: submitBtnWidth,
+                          height: submitBtnHeight,
+                          child: ElevatedButton(
+                            onPressed: _isLoading ? null : _submitData,
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF00C2FF),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(submitBtnRadius),
+                              ),
+                              elevation: 0,
+                              padding: EdgeInsets.zero,
+                              alignment: Alignment.center,
+                            ),
+                            child: _isLoading
+                                ? SizedBox(
+                                    width: isTablet ? 28 : 24,
+                                    height: isTablet ? 28 : 24,
+                                    child: const CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      valueColor: AlwaysStoppedAnimation<Color>(Color(0xFF0000D1)),
+                                    ),
+                                  )
+                                : Text(
+                                    'Sign Up',
+                                    style: TextStyle(
+                                      fontFamily: 'Poppins',
+                                      fontSize: submitBtnFontSize,
+                                      fontWeight: FontWeight.w600,
+                                      height: 1.0,
+                                      color: const Color(0xFF0000D1),
+                                    ),
                                   ),
-                                ),
+                          ),
                         ),
                       ),
-                    ),
+                    ],
                   ],
                 ),
               ),
@@ -1004,6 +1053,7 @@ class _DataCollectionScreenState extends State<DataCollectionScreen> {
           ),
         ),
       ),
+    ),
     );
   }
 }

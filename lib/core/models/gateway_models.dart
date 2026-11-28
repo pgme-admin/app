@@ -1,5 +1,8 @@
 /// Gateway Payment Models for PGME
 /// These models handle Gateway payment session creation, responses, and verification
+library;
+
+import 'package:pgme/core/utils/purchase_display.dart';
 
 class GatewaySession {
   final String paymentSessionId;
@@ -10,6 +13,13 @@ class GatewaySession {
   final bool isExisting; // Flag indicating if this is an existing pending payment
   final String? createdAt; // When the payment session was created
 
+  /// Price of the order before tax (`base_amount`), when the server sends it.
+  final num? baseAmount;
+
+  /// Set only when the server priced this order for a tester (Rs 1). Null for
+  /// every normal student and on servers that predate the Tester flow.
+  final TesterPrice? testerPrice;
+
   GatewaySession({
     required this.paymentSessionId,
     required this.amount,
@@ -18,6 +28,8 @@ class GatewaySession {
     this.metadata,
     this.isExisting = false,
     this.createdAt,
+    this.baseAmount,
+    this.testerPrice,
   });
 
   factory GatewaySession.fromJson(Map<String, dynamic> json) {
@@ -29,6 +41,8 @@ class GatewaySession {
       metadata: json['package'] ?? json['session'] ?? json['order_summary'],
       isExisting: json['is_existing'] as bool? ?? false,
       createdAt: json['created_at'] as String?,
+      baseAmount: json['base_amount'] is num ? json['base_amount'] as num : null,
+      testerPrice: TesterPrice.fromJson(json),
     );
   }
 

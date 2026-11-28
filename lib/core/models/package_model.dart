@@ -1,5 +1,6 @@
 import 'package:json_annotation/json_annotation.dart';
 import 'package:pgme/core/utils/package_type_slug.dart';
+import 'package:pgme/core/utils/purchase_display.dart';
 
 part 'package_model.g.dart';
 
@@ -19,6 +20,51 @@ List<String>? _featuresFromJson(dynamic value) {
         .toList();
   }
   return null;
+}
+
+/// `true` only for a real boolean true. Servers that predate a flag omit it.
+bool _isTrue(Object? value) => value == true;
+
+/// A non-empty string (an ISO date from the API), or null.
+String? _textOrNull(Object? value) {
+  if (value is! String) return null;
+  final text = value.trim();
+  return text.isEmpty ? null : text;
+}
+
+/// Tolerant parser for `bundled_packages`: skips malformed entries rather than
+/// failing the whole package (a combo whose bundle list is unreadable should
+/// still be purchasable; the UI just can't list its contents).
+List<BundledPackage>? _bundledFromJson(dynamic value) {
+  if (value is! List) return null;
+  final out = <BundledPackage>[];
+  for (final e in value) {
+    if (e is Map) {
+      final id = e['package_id']?.toString();
+      if (id == null || id.isEmpty) continue;
+      out.add(BundledPackage.fromJson(Map<String, dynamic>.from(e)));
+    }
+  }
+  return out;
+}
+
+/// One package granted by buying a combo, as listed in the package-details
+/// response (`bundled_packages`). The backend only sends id, name and
+/// thumbnail; the package type is resolved by the caller from the package
+/// list when it needs it.
+@JsonSerializable()
+class BundledPackage {
+  @JsonKey(name: 'package_id')
+  final String packageId;
+  final String? name;
+  @JsonKey(name: 'thumbnail_url')
+  final String? thumbnailUrl;
+
+  BundledPackage({required this.packageId, this.name, this.thumbnailUrl});
+
+  factory BundledPackage.fromJson(Map<String, dynamic> json) =>
+      _$BundledPackageFromJson(json);
+  Map<String, dynamic> toJson() => _$BundledPackageToJson(this);
 }
 
 @JsonSerializable()
@@ -83,6 +129,11 @@ class PackageModel {
 
   final String name;
 
+  /// Subject this package belongs to (list endpoint only). Used to offer the
+  /// sibling Theory / Practical / Combo packages of the same subject.
+  @JsonKey(name: 'subject_id')
+  final String? subjectId;
+
   /// Display name of the package type, e.g. "Theory", "Practical", "Combos".
   ///
   /// This is free text an admin can rename at any time — never compare against
@@ -143,8 +194,19 @@ class PackageModel {
   @JsonKey(name: 'is_purchased', defaultValue: false)
   final bool isPurchased;
 
+  /// Older servers' word for "had this package, has no access now". The app
+  /// treats it as not owned and buyable, never as a dead end.
   @JsonKey(name: 'access_revoked', defaultValue: false)
   final bool accessRevoked;
+
+  /// The student owned this package before and the access ended (refund,
+  /// dispute, admin action or expiry). Newer servers only; false otherwise.
+  @JsonKey(name: 'previous_access_ended', fromJson: _isTrue)
+  final bool previousAccessEnded;
+
+  /// When that earlier access ended (ISO date), when the server knows.
+  @JsonKey(name: 'previous_access_ended_at', fromJson: _textOrNull)
+  final String? previousAccessEndedAt;
 
   @JsonKey(name: 'expires_at')
   final String? expiresAt;
@@ -167,9 +229,15 @@ class PackageModel {
   @JsonKey(name: 'current_tier')
   final CurrentTierInfo? currentTier;
 
+  /// Packages granted together with this one. Non-empty only for combos, and
+  /// only returned by the package-details endpoint (not the list).
+  @JsonKey(name: 'bundled_packages', fromJson: _bundledFromJson)
+  final List<BundledPackage>? bundledPackages;
+
   PackageModel({
     required this.packageId,
     required this.name,
+    this.subjectId,
     this.type,
     this.packageTypeSlug,
     this.description,
@@ -189,6 +257,8 @@ class PackageModel {
     required this.displayOrder,
     required this.isPurchased,
     required this.accessRevoked,
+    this.previousAccessEnded = false,
+    this.previousAccessEndedAt,
     this.expiresAt,
     required this.hasTiers,
     this.tiers,
@@ -196,6 +266,7 @@ class PackageModel {
     this.currentTierIndex,
     this.currentTierName,
     this.currentTier,
+    this.bundledPackages,
   });
 
   factory PackageModel.fromJson(Map<String, dynamic> json) =>
@@ -211,6 +282,25 @@ class PackageModel {
   bool get isTheory => typeSlug == PackageTypeSlug.theory;
   bool get isPractical => typeSlug == PackageTypeSlug.practical;
   bool get isCombo => typeSlug == PackageTypeSlug.combo;
+
+  /// Owned before, not now (refund, dispute, admin action, expiry). Such a
+  /// package is shown and sold exactly like one never bought.
+  bool get hadEarlierAccessEnded => hadEarlierAccess(
+        owned: isPurchased,
+        previousAccessEnded: previousAccessEnded,
+        accessRevoked: accessRevoked,
+        endedAt: previousAccessEndedAt,
+      );
+
+  /// "Your earlier access to this package ended on 12 Nov 2026." (no date on
+  /// servers that do not send one), or null. The only trace of that history
+  /// a student ever sees; it never says why.
+  String? get earlierAccessNote => previousAccessNote(
+        owned: isPurchased,
+        previousAccessEnded: previousAccessEnded,
+        accessRevoked: accessRevoked,
+        endedAt: previousAccessEndedAt,
+      );
 
   /// Whether this package has rich HTML content
   bool get hasRichDescription =>
@@ -228,6 +318,7 @@ class PackageModel {
   PackageModel copyWith({
     String? packageId,
     String? name,
+    String? subjectId,
     String? type,
     String? packageTypeSlug,
     String? description,
@@ -247,6 +338,8 @@ class PackageModel {
     int? displayOrder,
     bool? isPurchased,
     bool? accessRevoked,
+    bool? previousAccessEnded,
+    String? previousAccessEndedAt,
     String? expiresAt,
     bool? hasTiers,
     List<PackageTier>? tiers,
@@ -254,10 +347,12 @@ class PackageModel {
     int? currentTierIndex,
     String? currentTierName,
     CurrentTierInfo? currentTier,
+    List<BundledPackage>? bundledPackages,
   }) {
     return PackageModel(
       packageId: packageId ?? this.packageId,
       name: name ?? this.name,
+      subjectId: subjectId ?? this.subjectId,
       type: type ?? this.type,
       packageTypeSlug: packageTypeSlug ?? this.packageTypeSlug,
       description: description ?? this.description,
@@ -277,6 +372,8 @@ class PackageModel {
       displayOrder: displayOrder ?? this.displayOrder,
       isPurchased: isPurchased ?? this.isPurchased,
       accessRevoked: accessRevoked ?? this.accessRevoked,
+      previousAccessEnded: previousAccessEnded ?? this.previousAccessEnded,
+      previousAccessEndedAt: previousAccessEndedAt ?? this.previousAccessEndedAt,
       expiresAt: expiresAt ?? this.expiresAt,
       hasTiers: hasTiers ?? this.hasTiers,
       tiers: tiers ?? this.tiers,
@@ -284,6 +381,7 @@ class PackageModel {
       currentTierIndex: currentTierIndex ?? this.currentTierIndex,
       currentTierName: currentTierName ?? this.currentTierName,
       currentTier: currentTier ?? this.currentTier,
+      bundledPackages: bundledPackages ?? this.bundledPackages,
     );
   }
 }

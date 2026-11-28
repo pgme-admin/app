@@ -114,7 +114,9 @@ class _AppDialog extends StatelessWidget {
               ),
             ],
           ),
-          child: Column(
+          // Scrolls when a long message meets a small phone or large text.
+          child: SingleChildScrollView(
+            child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               Container(
@@ -241,6 +243,7 @@ class _AppDialog extends StatelessWidget {
                 ),
               ],
             ],
+            ),
           ),
         ),
       ),

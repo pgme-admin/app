@@ -23,6 +23,10 @@ import 'package:pgme/core/utils/web_store_launcher.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
 import 'package:pgme/core/models/subject_model.dart';
 import 'package:pgme/core/services/onboarding_service.dart';
+import 'package:pgme/features/notes/screens/ebook_sample_screen.dart';
+import 'package:pgme/core/utils/display_format.dart';
+import 'package:pgme/core/widgets/skeletons.dart';
+import 'package:pgme/core/widgets/tappable.dart';
 
 class EbookListScreen extends StatefulWidget {
   final String? initialBookId;
@@ -186,7 +190,7 @@ class _EbookListScreenState extends State<EbookListScreen>
 
   String _formatPrice(int price) {
     if (Platform.isIOS) return '';
-    return '₹${price.toString().replaceAllMapped(RegExp(r'(\d{1,3})(?=(\d{3})+(?!\d))'), (Match m) => '${m[1]},')}';
+    return formatInr(price);
   }
 
   Future<void> _handleBuy(BookModel book) async {
@@ -295,6 +299,18 @@ class _EbookListScreenState extends State<EbookListScreen>
       if (mounted) {
         setState(() => _isPurchasing = false);
       }
+    }
+  }
+
+  /// Opens the free sample. Buying from its last page is the same purchase
+  /// as from the book itself (iOS: the web store).
+  Future<void> _openSample(BookModel book) async {
+    final result = await context.pushNamed<String>(
+      'ebook-sample',
+      queryParameters: {'bookId': book.bookId, 'title': book.title},
+    );
+    if (mounted && result == EbookSampleScreen.buyResult) {
+      await _handleBuy(book);
     }
   }
 
@@ -648,7 +664,12 @@ class _EbookListScreenState extends State<EbookListScreen>
 
     final hPadding = isTablet ? ResponsiveHelper.horizontalPadding(context) : 16.0;
 
-    return Scaffold(
+    // Back (button, gesture, iOS swipe) is held while a purchase runs, as on
+    // the package and book checkout screens: leaving mid-payment must not
+    // lose it silently.
+    return PopScope(
+      canPop: !_isPurchasing,
+      child: Scaffold(
       backgroundColor: backgroundColor,
       body: Stack(
         children: [
@@ -663,14 +684,7 @@ class _EbookListScreenState extends State<EbookListScreen>
                     padding: EdgeInsets.only(top: topPadding + (isTablet ? 21 : 16), left: hPadding, right: hPadding),
                     child: Row(
                       children: [
-                        GestureDetector(
-                          onTap: () => context.pop(),
-                          child: Icon(
-                            Icons.arrow_back_ios_new,
-                            size: isTablet ? 24 : 20,
-                            color: textColor,
-                          ),
-                        ),
+                        AppBackButton(color: textColor),
                         SizedBox(width: isTablet ? 16 : 12),
                         Text(
                           'eBook Store',
@@ -819,7 +833,13 @@ class _EbookListScreenState extends State<EbookListScreen>
                   // Content
                   Expanded(
                     child: _isLoading
-                        ? Center(child: CircularProgressIndicator(color: iconColor))
+                        // Book tiles in the grid's shape while the store loads.
+                        ? SkeletonGrid(
+                            crossAxisCount: isTablet ? 3 : 2,
+                            spacing: isTablet ? 16 : 12,
+                            childAspectRatio: isTablet ? 0.58 : 0.52,
+                            padding: EdgeInsets.symmetric(horizontal: hPadding),
+                          )
                         : _error != null
                             ? _buildErrorState(textColor, secondaryTextColor, iconColor, isTablet)
                             : _ebooks.isEmpty
@@ -844,7 +864,13 @@ class _EbookListScreenState extends State<EbookListScreen>
                                         crossAxisCount: isTablet ? 3 : 2,
                                         crossAxisSpacing: isTablet ? 16 : 12,
                                         mainAxisSpacing: isTablet ? 16 : 12,
-                                        childAspectRatio: isTablet ? 0.58 : 0.52,
+                                        // Taller only when a card has the
+                                        // sample button.
+                                        childAspectRatio: _ebooks.any((b) =>
+                                                b.hasSample &&
+                                                !_purchasedBookIds.contains(b.bookId))
+                                            ? (isTablet ? 0.52 : 0.44)
+                                            : (isTablet ? 0.58 : 0.52),
                                       ),
                                       itemCount: _ebooks.length + (_isLoadingMore ? 1 : 0),
                                       itemBuilder: (context, index) {
@@ -885,6 +911,7 @@ class _EbookListScreenState extends State<EbookListScreen>
             ),
         ],
       ),
+    ),
     );
   }
 
@@ -1156,7 +1183,37 @@ class _EbookListScreenState extends State<EbookListScreen>
                           ),
                         ),
                       )
-                    else
+                    else ...[
+                      if (book.hasSample) ...[
+                        SizedBox(
+                          width: double.infinity,
+                          height: isTablet ? 34 : 28,
+                          child: OutlinedButton(
+                            onPressed: () => _openSample(book),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: iconColor,
+                              side: BorderSide(color: iconColor.withValues(alpha: 0.5)),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(isTablet ? 10 : 8),
+                              ),
+                              padding: const EdgeInsets.symmetric(horizontal: 6),
+                            ),
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                'Read free sample',
+                                maxLines: 1,
+                                style: TextStyle(
+                                  fontFamily: 'Poppins',
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: isTablet ? 13 : 11,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        SizedBox(height: isTablet ? 8 : 6),
+                      ],
                       Row(
                         children: [
                           // Price
@@ -1215,6 +1272,7 @@ class _EbookListScreenState extends State<EbookListScreen>
                           ),
                         ],
                       ),
+                    ],
                   ],
                 ),
               ),
@@ -1466,7 +1524,39 @@ class _EbookListScreenState extends State<EbookListScreen>
                           ),
                         ),
                       )
-                    : Row(
+                    : Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                      if (book.hasSample) ...[
+                        SizedBox(
+                          width: double.infinity,
+                          height: isTablet ? 50 : 44,
+                          child: OutlinedButton.icon(
+                            onPressed: () {
+                              Navigator.pop(sheetContext);
+                              _openSample(book);
+                            },
+                            icon: Icon(Icons.auto_stories_outlined, size: isTablet ? 20 : 18),
+                            label: Text(
+                              'Read free sample',
+                              style: TextStyle(
+                                fontFamily: 'Poppins',
+                                fontWeight: FontWeight.w600,
+                                fontSize: btnFontSize,
+                              ),
+                            ),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: iconColor,
+                              side: BorderSide(color: iconColor.withValues(alpha: 0.5)),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(btnRadius),
+                              ),
+                            ),
+                          ),
+                        ),
+                        SizedBox(height: isTablet ? 14 : 10),
+                      ],
+                      Row(
                         children: [
                           // Price section
                           if (!Platform.isIOS)
@@ -1538,6 +1628,8 @@ class _EbookListScreenState extends State<EbookListScreen>
                               ),
                             ),
                           ),
+                        ],
+                      ),
                         ],
                       ),
               ),

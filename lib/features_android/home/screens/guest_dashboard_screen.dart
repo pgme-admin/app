@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:pgme/core/utils/package_type_slug.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 
@@ -270,10 +271,10 @@ class _GuestDashboardScreenState extends State<GuestDashboardScreen> {
 
                   // What We Offer Section (guest users - no purchase)
                   // Only show Theory and Practical package types
-                  if (provider.hasActivePurchase == false && provider.packageTypes.any((t) => t.name == 'Theory' || t.name == 'Practical'))
+                  if (provider.hasActivePurchase == false && provider.packageTypes.any((t) => const {PackageTypeSlug.theory, PackageTypeSlug.practical}.contains(PackageTypeSlug.kindOf(t.name))))
                     _buildWhatWeOfferSection(context, provider, isDark, textColor, isTablet),
 
-                  if (provider.hasActivePurchase == false && provider.packageTypes.any((t) => t.name == 'Theory' || t.name == 'Practical'))
+                  if (provider.hasActivePurchase == false && provider.packageTypes.any((t) => const {PackageTypeSlug.theory, PackageTypeSlug.practical}.contains(PackageTypeSlug.kindOf(t.name))))
                     SizedBox(height: isTablet ? 36.0 : 24.0),
 
                   // Books Section
@@ -405,9 +406,10 @@ class _GuestDashboardScreenState extends State<GuestDashboardScreen> {
     Color textColor,
     bool isTablet,
   ) {
-    // Filter to only show Theory, Practical and Combo package types
+    // Filter to only show Theory, Practical and Combo package types, however
+    // the admin has written their names (see PackageTypeSlug.kindOf).
     final filteredTypes = provider.packageTypes
-        .where((t) => t.name == 'Theory' || t.name == 'Practical' || t.name == 'Combo')
+        .where((t) => PackageTypeSlug.kindOf(t.name) != null)
         .toList();
 
     return Column(
@@ -662,7 +664,7 @@ class _GuestDashboardScreenState extends State<GuestDashboardScreen> {
                 // View Package Button
                 GestureDetector(
                   onTap: () {
-                    final route = packageType.name == 'Practical'
+                    final route = PackageTypeSlug.kindOf(packageType.name) == PackageTypeSlug.practical
                         ? '/practical-series'
                         : '/revision-series';
                     context.go(route);

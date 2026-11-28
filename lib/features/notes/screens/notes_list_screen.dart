@@ -7,6 +7,7 @@ import 'package:pgme/core/services/dashboard_service.dart';
 import 'package:pgme/core/models/subject_selection_model.dart';
 import 'package:pgme/core/models/package_model.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
+import 'package:pgme/core/widgets/tappable.dart';
 
 class NotesListScreen extends StatefulWidget {
   final bool isSubscribed;
@@ -98,21 +99,11 @@ class _NotesListScreenState extends State<NotesListScreen> {
               padding: EdgeInsets.only(top: topPadding + (isTablet ? 21 : 16), left: hPadding, right: hPadding),
               child: Row(
                 children: [
-                  // Back Arrow - navigates to home
-                  GestureDetector(
-                    onTap: () {
-                      // Navigate back to home tab
-                      context.go('/home?subscribed=${widget.isSubscribed}');
-                    },
-                    child: SizedBox(
-                      width: isTablet ? 30 : 24,
-                      height: isTablet ? 30 : 24,
-                      child: Icon(
-                        Icons.arrow_back,
-                        size: isTablet ? 30 : 24,
-                        color: textColor,
-                      ),
-                    ),
+                  // Back: the same as Android's Back (pops; Home when the
+                  // page was opened with nothing under it).
+                  AppBackButton(
+                    color: textColor,
+                    boxSize: isTablet ? 30 : 24,
                   ),
                   const Spacer(),
                   // Title

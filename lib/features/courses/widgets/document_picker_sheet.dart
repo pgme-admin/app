@@ -1,12 +1,17 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:pgme/core/models/ebook_access_model.dart';
 import 'package:pgme/core/models/library_item_model.dart';
 import 'package:pgme/core/models/selectable_document.dart';
 import 'package:pgme/core/services/dashboard_service.dart';
 import 'package:pgme/core/services/ebook_access_service.dart';
+import 'package:pgme/core/services/storage_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// Modal bottom sheet that shows the user's accessible documents (library
-/// notes + purchased ebooks) and lets them pick one to open inline.
+/// notes + purchased ebooks, PDF and EPUB) and lets them pick one to open
+/// beside the video.
 class DocumentPickerSheet extends StatefulWidget {
   final void Function(SelectableDocument) onDocumentSelected;
 
@@ -17,6 +22,29 @@ class DocumentPickerSheet extends StatefulWidget {
 
   @override
   State<DocumentPickerSheet> createState() => _DocumentPickerSheetState();
+
+  /// The documents that can be read beside a video: PDFs and EPUBs (Word and
+  /// PowerPoint files have no reader here), each with its format.
+  static ({List<SelectableDocument> library, List<SelectableDocument> ebooks})
+      pickable(List<LibraryItemModel> library, List<EbookAccessModel> ebooks) {
+    return (
+      library: [
+        for (final item in library)
+          if (SelectableDocument.readableFormat(item.fileFormat,
+                  url: item.fileUrl) !=
+              null)
+            SelectableDocument.fromLibraryItem(item),
+      ],
+      ebooks: [
+        for (final ebook in ebooks)
+          if (SelectableDocument.readableFormat(ebook.ebookFileFormat) != null)
+            SelectableDocument.fromEbook(ebook),
+      ],
+    );
+  }
+
+  /// Where the last list is kept for [userId] (one list per account).
+  static String cacheKey(String userId) => 'split_picker_documents_$userId';
 }
 
 class _DocumentPickerSheetState extends State<DocumentPickerSheet> {
@@ -24,6 +52,9 @@ class _DocumentPickerSheetState extends State<DocumentPickerSheet> {
   List<SelectableDocument> _ebookDocs = [];
   bool _isLoading = true;
   String? _error;
+
+  /// The list could not be refreshed: the one from the last visit is shown.
+  bool _showingSaved = false;
 
   @override
   void initState() {
@@ -37,6 +68,11 @@ class _DocumentPickerSheetState extends State<DocumentPickerSheet> {
       _error = null;
     });
 
+    String? userId;
+    try {
+      userId = await StorageService().getUserId();
+    } catch (_) {}
+
     try {
       final results = await Future.wait([
         DashboardService().getUserLibrary(),
@@ -45,30 +81,66 @@ class _DocumentPickerSheetState extends State<DocumentPickerSheet> {
 
       final libraryItems = results[0] as List<LibraryItemModel>;
       final ebooks = results[1] as List<EbookAccessModel>;
+      final docs = DocumentPickerSheet.pickable(libraryItems, ebooks);
 
       if (!mounted) return;
 
       setState(() {
-        _libraryDocs = libraryItems
-            .where((item) =>
-                item.fileFormat.toLowerCase() == 'pdf')
-            .map((item) => SelectableDocument.fromLibraryItem(item))
-            .toList();
-
-        _ebookDocs = ebooks
-            .where((ebook) =>
-                (ebook.ebookFileFormat ?? 'pdf').toLowerCase() == 'pdf')
-            .map((ebook) => SelectableDocument.fromEbook(ebook))
-            .toList();
-
+        _libraryDocs = docs.library;
+        _ebookDocs = docs.ebooks;
+        _showingSaved = false;
         _isLoading = false;
       });
+      if (userId != null) await _save(userId, docs.library, docs.ebooks);
     } catch (e) {
+      // Offline (or the server failed): the list from the last visit, so a
+      // downloaded book can still be read beside a downloaded lecture.
+      final saved = userId == null ? null : await _restore(userId);
       if (!mounted) return;
       setState(() {
-        _error = e.toString().replaceAll('Exception: ', '');
+        if (saved != null) {
+          _libraryDocs = saved.library;
+          _ebookDocs = saved.ebooks;
+          _showingSaved = true;
+        } else {
+          _error = e.toString().replaceAll('Exception: ', '');
+        }
         _isLoading = false;
       });
+    }
+  }
+
+  Future<void> _save(String userId, List<SelectableDocument> library,
+      List<SelectableDocument> ebooks) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+          DocumentPickerSheet.cacheKey(userId),
+          jsonEncode({
+            'library': [for (final d in library) d.toJson()],
+            'ebooks': [for (final d in ebooks) d.toJson()],
+          }));
+    } catch (_) {}
+  }
+
+  Future<({List<SelectableDocument> library, List<SelectableDocument> ebooks})?>
+      _restore(String userId) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(DocumentPickerSheet.cacheKey(userId));
+      if (raw == null) return null;
+      final data = jsonDecode(raw);
+      if (data is! Map) return null;
+      List<SelectableDocument> list(Object? items) => [
+            for (final item in (items is List ? items : const []))
+              if (SelectableDocument.fromJson(item) case final doc?) doc
+          ];
+      final library = list(data['library']);
+      final ebooks = list(data['ebooks']);
+      if (library.isEmpty && ebooks.isEmpty) return null;
+      return (library: library, ebooks: ebooks);
+    } catch (_) {
+      return null;
     }
   }
 
@@ -197,6 +269,7 @@ class _DocumentPickerSheetState extends State<DocumentPickerSheet> {
       controller: scrollController,
       padding: const EdgeInsets.symmetric(vertical: 8),
       children: [
+        if (_showingSaved) _buildSavedListNote(),
         if (_libraryDocs.isNotEmpty) ...[
           _buildSectionHeader('My Notes', _libraryDocs.length),
           ..._libraryDocs.map(_buildDocumentTile),
@@ -226,8 +299,48 @@ class _DocumentPickerSheetState extends State<DocumentPickerSheet> {
     );
   }
 
+  /// Offline: says the list is the saved one and what will open.
+  Widget _buildSavedListNote() {
+    return Semantics(
+      liveRegion: true,
+      child: Container(
+        margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+        padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
+        decoration: BoxDecoration(
+          color: Colors.white10,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          children: [
+            const Icon(Icons.cloud_off_outlined,
+                color: Colors.white54, size: 18),
+            const SizedBox(width: 10),
+            const Expanded(
+              child: Text(
+                'Could not refresh your documents. This is the list from your '
+                'last visit; downloaded books open without internet.',
+                style: TextStyle(
+                  color: Colors.white70,
+                  fontSize: 12,
+                  height: 1.35,
+                  fontFamily: 'Poppins',
+                ),
+              ),
+            ),
+            TextButton(
+              onPressed: _loadDocuments,
+              child: const Text('Retry',
+                  style: TextStyle(color: Color(0xFF00BEFA))),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildDocumentTile(SelectableDocument doc) {
     final subtitle = [
+      doc.formatLabel,
       doc.pageCountText,
       doc.formattedFileSize,
     ].where((s) => s.isNotEmpty).join('  •  ');

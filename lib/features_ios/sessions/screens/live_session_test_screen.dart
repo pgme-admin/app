@@ -834,7 +834,7 @@ class _LiveSessionTestScreenState extends State<LiveSessionTestScreen>
                     color: secondaryTextColor,
                   ),
                   const SizedBox(width: 4),
-                  Text(
+                  const Text(
                     'Free',
                     style: TextStyle(
                       fontSize: 13,

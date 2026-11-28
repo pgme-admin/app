@@ -4,11 +4,15 @@ import 'dart:io';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:pgme/core/services/user_service.dart';
 import 'package:pgme/core/services/storage_service.dart';
 import 'package:go_router/go_router.dart';
 import 'package:pgme/core/widgets/in_app_notification.dart';
+import 'package:pgme/core/routes/deep_links.dart';
+import 'package:pgme/features/auth/providers/auth_provider.dart';
+import 'package:provider/provider.dart';
 
 /// Local notifications plugin (shared between foreground + background)
 final FlutterLocalNotificationsPlugin _localNotifications =
@@ -110,6 +114,98 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
     } catch (e) {
       debugPrint('Background local notification error: $e');
     }
+  }
+}
+
+/// What tapping the in-app banner of a notification does with its link
+/// while the app is running (see [openBannerLink]).
+enum BannerLinkAction {
+  /// Open the screen on top of the one on show, so Back returns there.
+  push,
+
+  /// The screen on show is the same screen with other details (e.g.
+  /// `?join=1`): swap it, so Back does not meet the same screen twice.
+  replaceTop,
+
+  /// The screen on show is exactly the link: nothing to do.
+  none,
+
+  /// Home, the root: go there (pushing Home on top would stack a second one).
+  goHome,
+
+  /// Signed out, onboarding, or choosing a device: keep the link and open
+  /// it when Home is reached, as web links do (see DeepLinkPending).
+  hold,
+}
+
+/// Decides [BannerLinkAction] for [location] (an app path such as
+/// `/session/abc?join=1`) while [current] is on show. [canOpen]: signed
+/// in, onboarded and past the other-device question.
+BannerLinkAction decideBannerLink(String location, String current,
+    {bool canOpen = true}) {
+  final target = Uri.tryParse(location);
+  if (target == null || target.path.isEmpty) return BannerLinkAction.none;
+  if (!canOpen) return BannerLinkAction.hold;
+  if (target.path == '/home') return BannerLinkAction.goHome;
+  final shown = Uri.tryParse(current);
+  if (shown == null || shown.path != target.path) return BannerLinkAction.push;
+  return mapEquals(shown.queryParameters, target.queryParameters)
+      ? BannerLinkAction.none
+      : BannerLinkAction.replaceTop;
+}
+
+/// The location of the screen on top. go_router 13 keeps
+/// `RouteMatchList.uri` at the base location after a push, so the pushed
+/// page's own location is read from its match (inside the tab shell too).
+String topLocation(RouteMatchList config) {
+  if (config.isEmpty) return '';
+  RouteMatchBase last = config.matches.last;
+  while (last is ShellRouteMatch && last.matches.isNotEmpty) {
+    last = last.matches.last;
+  }
+  if (last is ImperativeRouteMatch) return last.matches.uri.toString();
+  return config.uri.toString();
+}
+
+/// Opens a tapped in-app banner's link on top of the screen the student is
+/// on, so Back returns there (it used to replace the whole stack, and Back
+/// went Home). A web link is mapped to its app screen first; one with no
+/// app screen goes through the router as before (opens in the browser, or
+/// Home). The cold-start path (a notification tapped while the app was
+/// closed) is separate: AppRouter opens it on top of Home.
+void openBannerLink(BuildContext context, String clickUrl) {
+  final router = GoRouter.of(context);
+  var location = clickUrl.trim();
+  if (location.startsWith('http://') || location.startsWith('https://')) {
+    final uri = Uri.tryParse(location);
+    final web = uri == null ? null : DeepLinks.resolve(uri);
+    if (web is! DeepLinkRoute) {
+      router.go(location); // deep_links.dart decides, as before
+      return;
+    }
+    location = web.location;
+  }
+  var canOpen = true;
+  try {
+    final auth = Provider.of<AuthProvider>(context, listen: false);
+    canOpen = auth.isAuthenticated &&
+        auth.onboardingCompleted &&
+        !auth.hasMultipleSessions;
+  } catch (_) {
+    // No AuthProvider above (tests): treated as signed in.
+  }
+  final current = topLocation(router.routerDelegate.currentConfiguration);
+  switch (decideBannerLink(location, current, canOpen: canOpen)) {
+    case BannerLinkAction.push:
+      router.push(location);
+    case BannerLinkAction.replaceTop:
+      router.pushReplacement(location);
+    case BannerLinkAction.goHome:
+      router.go(location);
+    case BannerLinkAction.hold:
+      DeepLinkPending.hold(location);
+    case BannerLinkAction.none:
+      break;
   }
 }
 
@@ -299,9 +395,7 @@ class PushNotificationService {
         onTap: (clickUrl != null && clickUrl.isNotEmpty)
             ? () {
                 final ctx = navigatorKey.currentContext;
-                if (ctx != null) {
-                  GoRouter.of(ctx).go(clickUrl);
-                }
+                if (ctx != null) openBannerLink(ctx, clickUrl);
               }
             : null,
       );

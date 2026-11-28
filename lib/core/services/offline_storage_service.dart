@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:pgme/core/models/offline_video_model.dart';
 
@@ -14,6 +15,10 @@ class OfflineStorageService {
 
   /// In-memory cache
   List<OfflineVideoModel>? _cachedVideos;
+
+  /// Forgets the in-memory cache (tests start from their own preferences).
+  @visibleForTesting
+  static void resetForTest() => _instance._cachedVideos = null;
 
   /// Load all offline video metadata from SharedPreferences
   Future<List<OfflineVideoModel>> getOfflineVideos() async {
@@ -74,6 +79,28 @@ class OfflineStorageService {
   Future<double> getTotalStorageUsedMb() async {
     final videos = await getOfflineVideos();
     return videos.fold<double>(0.0, (sum, v) => sum + v.fileSizeMb);
+  }
+
+  /// Replaces the saved entries with [videos] (same order).
+  Future<void> replaceOfflineVideos(List<OfflineVideoModel> videos) async {
+    await _persist(List.of(videos));
+  }
+
+  /// Updates one saved entry in place (no-op when it is not saved).
+  Future<void> updateOfflineVideo(OfflineVideoModel video) async {
+    final videos = await getOfflineVideos();
+    final i = videos.indexWhere((v) => v.videoId == video.videoId);
+    if (i < 0) return;
+    videos[i] = video;
+    await _persist(videos);
+  }
+
+  /// Removes every downloaded-video entry, and nothing else (the cached
+  /// "continue where you left off" video and playback positions stay).
+  Future<void> clearOfflineVideos() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_storageKey);
+    _cachedVideos = [];
   }
 
   /// Clear all offline metadata

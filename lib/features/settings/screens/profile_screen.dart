@@ -20,6 +20,7 @@ import 'package:pgme/core/widgets/shimmer_widgets.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/services/app_settings_service.dart';
 import 'package:pgme/features/courses/providers/download_provider.dart';
+import 'package:pgme/core/widgets/tappable.dart';
 
 class ProfileScreen extends StatefulWidget {
   const ProfileScreen({super.key});
@@ -142,6 +143,13 @@ class _ProfileScreenState extends State<ProfileScreen> {
         context.go('/login');
       }
     }
+  }
+
+  /// The stored value is lowercase ("female"); shown as a word ("Female").
+  static String _genderLabel(String? gender) {
+    final g = gender?.trim() ?? '';
+    if (g.isEmpty) return 'Not set';
+    return g[0].toUpperCase() + g.substring(1);
   }
 
   @override
@@ -270,22 +278,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            GestureDetector(
-                              onTap: () => context.pop(),
-                              child: Container(
-                                width: isTablet ? 50 : 40,
-                                height: isTablet ? 50 : 40,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: isDark ? AppColors.darkSurface : Colors.white,
-                                ),
-                                child: Icon(
-                                  Icons.arrow_back,
-                                  size: isTablet ? 25 : 20,
-                                  color: textColor,
-                                ),
-                              ),
-                            ),
+                            AppBackButton(color: textColor, height: isTablet ? 50 : 40),
                             SizedBox(height: isTablet ? 16 : 12),
                             Row(
                               crossAxisAlignment: CrossAxisAlignment.center,
@@ -677,7 +670,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           _buildInfoRow(
                             icon: Icons.wc_outlined,
                             label: 'GENDER',
-                            value: _user?.gender ?? 'Not set',
+                            value: _genderLabel(_user?.gender),
                             showDivider: false,
                             textColor: textColor,
                             secondaryTextColor: secondaryTextColor,

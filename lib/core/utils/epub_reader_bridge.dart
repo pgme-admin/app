@@ -95,10 +95,27 @@ class EpubOverlap {
 /// of text, the same at every font size).
 class EpubPageInfo {
   const EpubPageInfo(
-      {required this.mode, required this.current, required this.total});
+      {required this.mode,
+      required this.current,
+      required this.total,
+      this.first});
   final String mode;
   final int? current;
   final int total;
+
+  /// The left page of a two-page spread ([current] is the right one).
+  final int? first;
+
+  /// "Page 12 of 47", or "Pages 12-13 of 47" for a spread. Null when the
+  /// current page is not known.
+  String? get label {
+    final page = current;
+    if (page == null) return null;
+    final left = first;
+    return left != null && left < page
+        ? 'Pages $left-$page of $total'
+        : 'Page $page of $total';
+  }
 
   static EpubPageInfo? fromJson(Object? raw) {
     final data = raw is String ? jsonDecode(raw) : raw;
@@ -107,17 +124,66 @@ class EpubPageInfo {
     final total = (data['total'] as num?)?.toInt() ?? 0;
     if (mode is! String || total < 1) return null;
     return EpubPageInfo(
-        mode: mode, current: (data['current'] as num?)?.toInt(), total: total);
+        mode: mode,
+        current: (data['current'] as num?)?.toInt(),
+        total: total,
+        first: (data['first'] as num?)?.toInt());
   }
 }
 
 /// Where a location is in the book: chapter title and page, for the
 /// bookmarks and notes lists.
 class EpubPlace {
-  const EpubPlace({required this.cfi, required this.chapter, this.page});
+  const EpubPlace(
+      {required this.cfi, required this.chapter, this.page, this.href});
   final String cfi;
   final String chapter;
   final int? page;
+
+  /// The chapter file (spine item) it is in, e.g. 'OEBPS/ch02.xhtml'.
+  final String? href;
+
+  static EpubPlace? fromJson(Object? raw) {
+    if (raw is! Map || raw['cfi'] is! String) return null;
+    final page = (raw['page'] as num?)?.toInt();
+    final href = raw['href'];
+    return EpubPlace(
+        cfi: raw['cfi'] as String,
+        chapter: (raw['chapter'] as String? ?? '').trim(),
+        page: page != null && page > 0 ? page : null,
+        href: href is String && href.isNotEmpty ? href : null);
+  }
+}
+
+/// Book order of two locations (epub.js's own rules): chapter, then place in
+/// it. A range counts from where it starts.
+int compareEpubCfi(String a, String b) {
+  final x = _cfiSteps(a), y = _cfiSteps(b);
+  for (var i = 0; i < x.length && i < y.length; i++) {
+    if (x[i] != y[i]) return x[i].compareTo(y[i]);
+  }
+  return x.length.compareTo(y.length);
+}
+
+/// The spine item (chapter file) a location is in, from 0; null when it is
+/// not a location.
+int? epubSpineIndex(String cfi) {
+  final m = RegExp(r'^epubcfi\(/\d+/(\d+)').firstMatch(cfi);
+  if (m == null) return null;
+  return int.parse(m.group(1)!) ~/ 2 - 1;
+}
+
+/// The numbers of a location in order: package step, chapter, the path to
+/// the text and the place in it. Ids in brackets are only assertions.
+List<int> _cfiSteps(String cfi) {
+  if (!cfi.startsWith('epubcfi(')) return const [1 << 30];
+  var body = cfi.substring(8, cfi.endsWith(')') ? cfi.length - 1 : cfi.length);
+  body = body.replaceAll(RegExp(r'\[(?:\^.|[^\]])*\]'), '');
+  final parts = body.split(',');
+  final path = parts.length > 1 ? parts[0] + parts[1] : parts[0];
+  return [
+    for (final m in RegExp(r'[/:](\d+)').allMatches(path)) int.parse(m.group(1)!)
+  ];
 }
 
 /// A table or figure copied out of the page for the focus view: markup with
@@ -156,9 +222,11 @@ class EpubFocusMarkup {
 /// * underline styling and clearing a selection (stale selection flags
 ///   block every page turn).
 ///
-/// Page turns requested by the page itself (Android swipe) are sent to
-/// Flutter as `pgmeTurnRequest`, so every turn goes through the reader's
-/// turn animation.
+/// Page turns requested by the page itself are sent to Flutter as
+/// `pgmeTurnRequest`, so every turn goes through the reader's turn
+/// animation. Swipes are not among them any more: the reader recognises
+/// swipes in Flutter on both platforms and the page's own Android swipe
+/// detector is off (`EpubViewer.pageHandlesSwipes: false`).
 class EpubReaderBridge {
   EpubReaderBridge._();
 
@@ -366,26 +434,56 @@ class EpubReaderBridge {
     }
   }
 
-  /// Chapter and page for each of [cfis], in book order.
+  /// Chapter and page for each of [cfis], in book order. Asked in parts, so
+  /// hundreds of notes never hold up the page.
   static Future<List<EpubPlace>> describe(
       EpubController controller, List<String> cfis) async {
-    if (cfis.isEmpty) return const [];
-    final raw = await _eval(controller,
-        'window.pgme ? window.pgme.describe(${jsonEncode(cfis)}) : null',
-        timeout: const Duration(seconds: 3));
+    final places = <EpubPlace>[];
+    for (var i = 0; i < cfis.length; i += 100) {
+      final part = cfis.sublist(i, i + 100 > cfis.length ? cfis.length : i + 100);
+      final raw = await _eval(controller,
+          'window.pgme ? window.pgme.describe(${jsonEncode(part)}) : null',
+          timeout: const Duration(seconds: 3));
+      try {
+        final data = raw is String ? jsonDecode(raw) : raw;
+        if (data is! List) continue;
+        for (final e in data) {
+          final place = EpubPlace.fromJson(e);
+          if (place != null) places.add(place);
+        }
+      } catch (_) {}
+    }
+    places.sort((a, b) => compareEpubCfi(a.cfi, b.cfi));
+    return places;
+  }
+
+  /// The exact pages of [cfis], which must all be in one chapter: the chapter
+  /// is laid out off screen as the reader shows it. Null when the book is
+  /// busy (being counted) or cannot tell; ask again when its pages are ready.
+  static Future<Map<String, int>?> exactPages(
+      EpubController controller, List<String> cfis,
+      {required double width,
+      required double height,
+      bool spread = false}) async {
+    final webView = controller.webViewController;
+    if (webView == null || cfis.isEmpty) return null;
     try {
+      final result = await webView
+          .callAsyncJavaScript(
+              functionBody: 'return window.pgme ? await window.pgme.exactPages('
+                  '${jsonEncode(cfis)}, ${width.floor()}, ${height.floor()}, $spread) : null;')
+          .timeout(const Duration(seconds: 14));
+      final raw = result?.value;
       final data = raw is String ? jsonDecode(raw) : raw;
-      if (data is! List) return const [];
-      return [
-        for (final e in data)
-          if (e is Map && e['cfi'] is String)
-            EpubPlace(
-                cfi: e['cfi'] as String,
-                chapter: (e['chapter'] as String? ?? '').trim(),
-                page: (e['page'] as num?)?.toInt())
-      ];
-    } catch (_) {
-      return const [];
+      if (data is! Map) return null;
+      return {
+        for (final e in data.entries)
+          if (e.key is String && e.value is num && (e.value as num) > 0)
+            e.key as String: (e.value as num).toInt()
+      };
+    } catch (e) {
+      debugPrint('[EPUB] exact pages unavailable: $e');
+      return null;
     }
   }
 
@@ -466,6 +564,10 @@ class EpubReaderBridge {
     await _eval(controller, source);
   }
 
+  /// The page helpers, for tests.
+  @visibleForTesting
+  static String get script => _script;
+
   static const String _script = r'''
 (function () {
   if (typeof rendition === 'undefined' || !rendition) return false;
@@ -530,6 +632,41 @@ class EpubReaderBridge {
       }
     } catch (err) {}
     return mergeLines(out);
+  }
+  // Where a range starts on the page: its first visible character. (Lines
+  // sorted by height are no use: a highlight that runs on to the next page
+  // has its second part higher up.)
+  function startRect(range) {
+    try {
+      var node = range.startContainer, doc = node.ownerDocument;
+      var walker = doc.createTreeWalker(doc.body || doc.documentElement, 4 /* SHOW_TEXT */, null);
+      var t = null, from = 0;
+      if (node.nodeType === 3) {
+        walker.currentNode = t = node;
+        from = range.startOffset;
+      } else {
+        var child = node.childNodes[range.startOffset] || node;
+        walker.currentNode = child;
+        t = child.nodeType === 3 ? child : walker.nextNode();
+      }
+      for (var tries = 0; t && tries < 60; tries++) {
+        for (var i = from, n = 0; i < t.length && n < 4; i++) {
+          if (/\s/.test(t.data.charAt(i))) continue;
+          n++;
+          var r = doc.createRange();
+          r.setStart(t, i);
+          r.setEnd(t, Math.min(t.length, i + 1));
+          var list = r.getClientRects();
+          for (var k = 0; k < list.length; k++) {
+            if (list[k].width > 0 && list[k].height > 0) return list[k];
+          }
+        }
+        from = 0;
+        t = walker.nextNode();
+      }
+      var box = range.getBoundingClientRect();
+      return box && (box.width || box.height) ? box : null;
+    } catch (e) { return null; }
   }
   function ownerOf(obj, key) {
     var p = obj;
@@ -643,6 +780,10 @@ class EpubReaderBridge {
       'animation:pgmeFlash 2.4s ease-out forwards;}' +
       'g.pgme-flash rect{rx:3px;ry:3px;}' +
       '@keyframes pgmeFlash{0%{opacity:0}12%{opacity:.6}70%{opacity:.6}100%{opacity:0}}';
+    // Opened from the notes list: the mark itself beats twice.
+    css += 'g.pgme-pulse{animation:pgmePulse 2.2s ease-in-out;}' +
+      '@keyframes pgmePulse{0%,50%,100%{opacity:.5}15%,65%{opacity:1}35%,85%{opacity:.12}}' +
+      '@media (prefers-reduced-motion:reduce){g.pgme-pulse,g.pgme-flash{animation:none !important;opacity:.85;}}';
     style.textContent = css;
     return true;
   };
@@ -765,6 +906,7 @@ class EpubReaderBridge {
     };
   });
   pgme.turn = function (forward) {
+    ++pgme.moves;
     // The page refuses to turn while its selection flags are set. When no
     // text is actually selected those flags are stale: clear them, or every
     // later turn would be silently ignored (a frozen book).
@@ -777,18 +919,72 @@ class EpubReaderBridge {
     }
     return true;
   };
+  // Whether the start of a location is on the visible page (null: unknown).
+  function startsOnScreen(cfi) {
+    try {
+      var c = contentsFor(cfi);
+      if (!c) return false;
+      var range = c.range(cfi), fr = frameRect(c);
+      var r = range && startRect(range);
+      if (!r || !fr) return null;
+      var x = r.left + fr.left, y = r.top + fr.top;
+      return x >= -1 && x < window.innerWidth && y >= -1 && y < window.innerHeight;
+    } catch (e) { return null; }
+  }
+  pgme.moves = 0;
   pgme.goTo = function (target, flash) {
     if (!pgme.hasSelection()) clearSelectionFlags();
+    var move = ++pgme.moves;
     var shown;
     try { shown = rendition.display(target); } catch (e) { return false; }
-    if (flash && shown && shown.then) {
-      shown.then(function () { setTimeout(function () { pgme.flash(target); }, 80); });
+    var place = typeof target === 'string' && target.indexOf('epubcfi(') === 0;
+    if (place && shown && shown.then) {
+      // A chapter that has just opened can still move (text size, fonts,
+      // images): make sure the place itself is on the page.
+      var land = function (left) {
+        setTimeout(function () {
+          if (move !== pgme.moves) return;
+          if (left > 0 && startsOnScreen(target) === false) {
+            rendition.display(target).then(function () { land(left - 1); }, function () {});
+            return;
+          }
+          if (flash) pgme.flash(target);
+        }, 120);
+      };
+      shown.then(function () { land(3); }, function () {});
     }
     return true;
   };
+  // Marks the text at a location for a moment: the highlight or underline
+  // there beats; other places get a short colour.
   pgme.flash = function (cfi) {
     if (typeof cfi !== 'string' || cfi.indexOf('epubcfi(') !== 0) return false;
-    // Already highlighted by the reader: it is visible as it is.
+    var marked = false;
+    ['highlight', 'underline'].forEach(function (type) {
+      var a = store()[encodeURI(cfi + type)];
+      var el = a && a.className !== 'pgme-flash' && a.mark && a.mark.element;
+      if (!el || !el.classList) return;
+      marked = true;
+      el.classList.remove('pgme-pulse');
+      void el.getBoundingClientRect();
+      el.classList.add('pgme-pulse');
+      setTimeout(function () { el.classList.remove('pgme-pulse'); }, 2300);
+    });
+    if (marked) return true;
+    // A point (a page note): mark the words that follow it.
+    var c = contentsFor(cfi);
+    try {
+      var at = c && c.range(cfi);
+      if (at && at.collapsed && at.startContainer.nodeType === 3) {
+        var node = at.startContainer, end = Math.min(node.length, at.startOffset + 90);
+        if (end > at.startOffset) {
+          var words = node.ownerDocument.createRange();
+          words.setStart(node, at.startOffset);
+          words.setEnd(node, end);
+          cfi = c.cfiFromRange(words);
+        }
+      }
+    } catch (e) {}
     if (store()[encodeURI(cfi + 'highlight')]) return false;
     try {
       var ann = rendition.annotations.highlight(cfi, {}, null, 'pgme-flash', {});
@@ -949,7 +1145,15 @@ class EpubReaderBridge {
         gone = true;
         clearTimeout(cap);
         requestAnimationFrame(function () {
-          requestAnimationFrame(function () { setTimeout(resolve, 30); });
+          requestAnimationFrame(function () {
+            setTimeout(function () {
+              // epub.js lays the chapter out before it applies the reader's
+              // text size, and does not always notice the change: measure
+              // the text as it is now.
+              try { r.manager.views.first().expand(); } catch (e) {}
+              resolve();
+            }, 30);
+          });
         });
       }
       Promise.all(waits).then(go, go);
@@ -1113,6 +1317,7 @@ class EpubReaderBridge {
     // A different layout: the old exact pages no longer match the screen.
     if (pgme.screen && pgme.screen.key !== key) pgme.screen = null;
     if (pgme.paginating || pgme.counting) return false;
+    if (pgme.locating) { pgme.askAgain = true; return false; }
     // 1. Exact screen pages, counted once per layout. Needs no index, so
     //    it starts at once.
     if (!pgme.screen && !(countTries[key] >= 2)) {
@@ -1163,27 +1368,36 @@ class EpubReaderBridge {
     }
     return startsCache.bySection[idx] || [];
   }
+  function columnIn(m, c, cfi) {
+    var range = c.range(cfi);
+    var r = range ? startRect(range) : null;
+    var pw = m.layout.pageWidth || m.layout.width;
+    if (!r || !pw) return null;
+    return Math.floor(Math.max(0, r.left) / pw) + 1;
+  }
   function screenColumnOf(cfi) {
     try {
       var m = rendition.manager;
       if (!m || !m.layout || rendition.settings.flow === 'scrolled') return null;
       var c = contentsFor(cfi);
-      if (!c) return null;
-      var range = c.range(cfi);
-      var rects = range ? textRects(range) : [];
-      var r = rects.length ? rects[0] : (range ? range.getBoundingClientRect() : null);
-      var pw = m.layout.pageWidth || m.layout.width;
-      if (!r || !pw) return null;
-      return Math.floor(Math.max(0, r.left) / pw) + 1;
+      return c ? columnIn(m, c, cfi) : null;
     } catch (e) { return null; }
   }
+  // Pages within their chapter measured by laying the chapter out off screen
+  // (see exactPages), for the current layout.
+  var measured = { key: null, pages: {} };
+  function measuredPage(cfi) {
+    return pgme.screen && measured.key === pgme.screen.key ? measured.pages[cfi] : undefined;
+  }
+  // Null when it cannot be told (never a guess such as the first page).
   function pageInChapter(cfi, idx) {
     var n = pgme.screen.counts[idx] || 0;
     if (n <= 1) return 1;
-    var col = screenColumnOf(cfi);
+    var col = screenColumnOf(cfi) || measuredPage(cfi);
     if (col) return Math.min(n, col);
+    if (!locationsReady()) return null;
     var starts = sectionStarts(idx), cmp = new ePub.CFI(), before = 0;
-    if (!starts.length) return 1;
+    if (!starts.length) return null;
     for (var i = 0; i < starts.length; i++) {
       try { if (cmp.compare(starts[i], cfi) <= 0) before++; } catch (e) {}
     }
@@ -1195,8 +1409,61 @@ class EpubReaderBridge {
     try { idx = new ePub.CFI(cfi).spinePos; } catch (e) { return null; }
     var sc = pgme.screen;
     if (!sc || !(idx >= 0) || idx >= sc.counts.length) return null;
-    return Math.max(1, sc.offsets[idx] + pageInChapter(cfi, idx));
+    var within = pageInChapter(cfi, idx);
+    return within ? Math.max(1, sc.offsets[idx] + within) : null;
   }
+  // Exact pages of locations in one chapter that is not on screen: laid out
+  // off screen like the reader shows it. Resolves with {cfi: page} as JSON,
+  // or null while the book is being counted.
+  pgme.locating = false;
+  pgme.askAgain = false;
+  pgme.exactPages = function (cfis, w, h, spread) {
+    var sc = pgme.screen;
+    if (!sc || pgme.counting || pgme.paginating || pgme.locating || !cfis || !cfis.length) {
+      return Promise.resolve(null);
+    }
+    var idx = -1;
+    try { idx = new ePub.CFI(cfis[0]).spinePos; } catch (e) {}
+    var sec = idx >= 0 ? book.spine.get(idx) : null;
+    if (!sec) return Promise.resolve(null);
+    if (measured.key !== sc.key) measured = { key: sc.key, pages: {} };
+    function answer() {
+      var out = {};
+      cfis.forEach(function (cfi) {
+        var page = screenPageAt(cfi);
+        if (page) out[cfi] = page;
+      });
+      return JSON.stringify(out);
+    }
+    var missing = cfis.filter(function (cfi) { return !screenColumnOf(cfi) && !measured.pages[cfi]; });
+    if (!missing.length || (sc.counts[idx] || 0) <= 1) return Promise.resolve(answer());
+    pgme.locating = true;
+    return new Promise(function (resolve) {
+      withOffscreen(w, h, spread, function (r, finish) {
+        r.display(sec.href).then(function () { return settled(r); }).then(function () {
+          var v = r.manager.views.first(), found = {};
+          missing.forEach(function (cfi) {
+            try {
+              var col = columnIn(r.manager, v.contents, cfi);
+              if (col) found[cfi] = col;
+            } catch (e) {}
+          });
+          finish(found);
+        }).catch(function () { finish(null); });
+      }, function (found) {
+        pgme.locating = false;
+        if (found && measured.key === sc.key) {
+          Object.keys(found).forEach(function (cfi) { measured.pages[cfi] = found[cfi]; });
+        }
+        // Page numbers asked for meanwhile.
+        if (pgme.askAgain) {
+          pgme.askAgain = false;
+          call('pgmePagesReady', { key: null, size: 0, final: false });
+        }
+        resolve(answer());
+      }, 8000);
+    });
+  };
   // Text pages: page N starts at location N-1, so a position's page is the
   // number of page starts at or before it.
   function startsUpTo(cfi) {
@@ -1228,8 +1495,7 @@ class EpubReaderBridge {
       var c = contentsFor(cfi);
       if (!c) return null;
       var range = c.range(cfi);
-      var rects = range ? textRects(range) : [];
-      var r = rects.length ? rects[0] : (range ? range.getBoundingClientRect() : null);
+      var r = range ? startRect(range) : null;
       if (!r) return null;
       var step = m.layout.delta || m.layout.width;
       if (!step) return null;
@@ -1250,6 +1516,20 @@ class EpubReaderBridge {
     } catch (e) {}
     return 0;
   }
+  // Pages of a chapter on screen, or null while its text has outgrown (or no
+  // longer fills) the pages it is laid out on.
+  function settledPages(idx) {
+    var pages = null;
+    try {
+      var lay = rendition.manager.layout, pw = lay.pageWidth || lay.width;
+      rendition.views().forEach(function (v) {
+        if (!v || !v.section || v.section.index !== idx || !v.contents) return;
+        var spare = v.width() - v.contents.textWidth();
+        if (spare >= 0 && spare < pw * (lay.divisor || 1) + 1) pages = lay.count(v.width()).pages;
+      });
+    } catch (e) {}
+    return pages >= 1 ? pages : null;
+  }
   pgme.pageInfo = function () {
     var loc = rendition.location;
     var mode = pageMode();
@@ -1260,18 +1540,28 @@ class EpubReaderBridge {
       var idx = end.index;
       if (!(idx >= 0) || idx >= sc.counts.length) return null;
       // The reader's own count for the chapter on screen is the truth; a
-      // chapter laid out differently (late font or image) is corrected.
-      if (paged && loc.start.index === idx && loc.start.displayed &&
-          loc.start.displayed.total >= 1 && loc.start.displayed.total !== sc.counts[idx]) {
+      // chapter laid out differently (late font or image) is corrected. Not
+      // while it is still being laid out again (text size), when its old
+      // count would replace the right one.
+      var shown = paged && loc.start.index === idx ? settledPages(idx) : null;
+      if (shown && shown !== sc.counts[idx]) {
         var fixed = sc.counts.slice();
-        fixed[idx] = loc.start.displayed.total;
+        fixed[idx] = shown;
         useCounts(sc.key, fixed);
         sc = pgme.screen;
         setTimeout(function () { screenReady(sc.key); }, 0);
       }
       var within = paged ? end.displayed.page : pageInChapter(loc.start.cfi, idx);
+      // Scrolling, before the place can be told: no number (not page 1).
+      if (!within) return JSON.stringify({ mode: mode, current: null, total: sc.total });
       var current = sc.offsets[idx] + Math.min(Math.max(1, within), Math.max(1, sc.counts[idx]));
-      return JSON.stringify({ mode: mode, current: Math.min(current, sc.total), total: sc.total });
+      // Two facing pages: the left one too.
+      var first = null;
+      if (paged && loc.start.displayed && loc.start.index < sc.counts.length) {
+        first = sc.offsets[loc.start.index] +
+          Math.min(Math.max(1, loc.start.displayed.page), Math.max(1, sc.counts[loc.start.index]));
+      }
+      return JSON.stringify({ mode: mode, current: Math.min(current, sc.total), first: first, total: sc.total });
     }
     // A screen holds about one page start: count up to the screen's end,
     // so "go to page N" shows N.
@@ -1311,6 +1601,7 @@ class EpubReaderBridge {
     if (!pgme.hasSelection()) clearSelectionFlags();
     // Each move is judged on the location it produced: epub.js reports a
     // new location a moment after a jump or turn resolves.
+    ++pgme.moves;
     function whenRelocated(fn) {
       var fired = false;
       function go() {
@@ -1395,7 +1686,9 @@ class EpubReaderBridge {
         if (t.spine >= 0 && t.spine < spine) before = t.label;
       }
       var page = mode === 'locations' ? (screenPageOf(cfi) || pageOf(cfi, mode)) : pageOf(cfi, mode);
-      list.push({ cfi: cfi, chapter: chapter || before, page: page });
+      var item = null;
+      try { item = spine >= 0 && book.spine ? book.spine.get(spine) : null; } catch (e) {}
+      list.push({ cfi: cfi, chapter: chapter || before, page: page, href: (item && item.href) || null });
     });
     list.sort(function (a, b) {
       try { return cmp.compare(a.cfi, b.cfi); } catch (e) { return 0; }

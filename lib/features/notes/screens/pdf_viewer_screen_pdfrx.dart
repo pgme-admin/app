@@ -5,7 +5,6 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
-import 'package:go_router/go_router.dart';
 import 'package:pdfrx/pdfrx.dart';
 import 'package:provider/provider.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
@@ -24,8 +23,11 @@ import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/utils/highlight_placement.dart';
 import 'package:pgme/core/utils/page_slot_layout.dart';
+import 'package:pgme/core/utils/reader_sample.dart';
+import 'package:pgme/core/widgets/sample_widgets.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
 import 'package:pgme/features/notes/widgets/bookmarks_drawer.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
 
 // ─────────────────────────────────────────────────────────────────────
 // Local data class to replace Syncfusion's Annotation objects.
@@ -86,6 +88,9 @@ class PdfViewerScreen extends StatefulWidget {
   /// Called by the toolbar's leading button when [embedded] is true.
   final VoidCallback? onClose;
 
+  /// Set when the file is a free sample: nothing is saved for it.
+  final ReaderSample? sample;
+
   const PdfViewerScreen({
     super.key,
     this.documentId,
@@ -95,6 +100,7 @@ class PdfViewerScreen extends StatefulWidget {
     this.source,
     this.embedded = false,
     this.onClose,
+    this.sample,
   }) : assert(documentId != null || pdfUrl != null || filePath != null);
 
   @override
@@ -431,6 +437,8 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
         target = from;
       }
     }
+    // A swipe on past the last page of a sample: what comes next.
+    if (target > _pdfController.pageCount) widget.sample?.goPastEnd();
     _snapOnGestureEnd = true;
     _snapToPage(target);
   }
@@ -1317,6 +1325,8 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   }
 
   void _showContextMenuFromSelection() {
+    // Nothing is kept of a sample, so there is no menu to mark its text.
+    if (widget.sample != null) return;
     if (_currentSelections == null || _currentSelections!.isEmpty) {
       return;
     }
@@ -2162,7 +2172,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                       decoration: BoxDecoration(
                         color: AppColors.primaryBlue.withValues(alpha: 0.06),
                         borderRadius: BorderRadius.circular(10),
-                        border: Border(
+                        border: const Border(
                             left: BorderSide(
                                 color: AppColors.primaryBlue, width: 3)),
                       ),
@@ -2327,6 +2337,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   // ── All notes panel ───────────────────────────────────────────────
 
   void _showAllNotesPanel() {
+    if (_refusedInSample()) return;
     final isDark =
         Provider.of<ThemeProvider>(context, listen: false).isDarkMode;
     final isTablet = ResponsiveHelper.isTablet(context);
@@ -3542,7 +3553,37 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
 
   // ── Selection guard for bottom bar ────────────────────────────────
 
+  /// Tells a sample whether its last page is on screen. After the frame: it
+  /// rebuilds the screen around this reader, and pdfrx reports pages while
+  /// it is laying out.
+  void _reportSamplePage(int page) {
+    final sample = widget.sample;
+    if (sample == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      sample.setAtEnd(_totalPages > 0 && page >= _totalPages);
+    });
+    WidgetsBinding.instance.scheduleFrame();
+  }
+
+  /// In a sample, says that highlights and notes need the full book.
+  bool _refusedInSample() {
+    if (widget.sample == null) return false;
+    ScaffoldMessenger.of(context)
+      ..clearSnackBars()
+      ..showSnackBar(
+        const SnackBar(
+          content: Text(ReaderSample.annotationsMessage),
+          duration: Duration(seconds: 2),
+          behavior: SnackBarBehavior.floating,
+          margin: EdgeInsets.fromLTRB(16, 0, 16, 8),
+        ),
+      );
+    return true;
+  }
+
   void _requireSelectionOr(VoidCallback action) {
+    if (_refusedInSample()) return;
     // Also check captured bounds (from context menu) in case live selection cleared
     final hasSelection = (_currentSelections != null && _currentSelections!.isNotEmpty) ||
         (_capturedBounds != null && _capturedBounds!.isNotEmpty);
@@ -3550,11 +3591,11 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
       ScaffoldMessenger.of(context)
         ..clearSnackBars()
         ..showSnackBar(
-          SnackBar(
-            content: const Text('Select text first by long-pressing on it'),
-            duration: const Duration(seconds: 2),
+          const SnackBar(
+            content: Text('Select text first by long-pressing on it'),
+            duration: Duration(seconds: 2),
             behavior: SnackBarBehavior.floating,
-            margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            margin: EdgeInsets.fromLTRB(16, 0, 16, 8),
           ),
         );
       return;
@@ -3960,12 +4001,14 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
           if (pageNumber != null) {
             _currentPage.value = pageNumber;
             _debouncedSaveProgress(pageNumber);
+            _reportSamplePage(pageNumber);
           }
         },
         onDocumentChanged: (document) {
           if (document != null && !_isPdfReady) {
             setState(() => _isPdfReady = true);
             _textSearcher = _createTextSearcher();
+            _reportSamplePage(_currentPage.value);
             _loadHighlights();
             _loadBookmarks();
             _restoreProgress();
@@ -4010,7 +4053,9 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
             Row(
               children: [
                 GestureDetector(
-                  onTap: _closeReader,
+                  // The same steps as Android's Back (selection, search,
+                  // drawer, then the book).
+                  onTap: () => AppBack.press(context, _handleBack),
                   child: Container(
                     width: isTablet ? 44 : 36,
                     height: isTablet ? 44 : 36,
@@ -4020,7 +4065,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                           ? AppColors.darkSurface
                           : const Color(0xFFF5F5F5),
                     ),
-                    child: Icon(widget.embedded ? Icons.close : Icons.arrow_back,
+                    child: Icon(widget.embedded ? Icons.close : AppBackButton.glyph,
                         size: isTablet ? 22 : 18, color: textColor),
                   ),
                 ),
@@ -4036,6 +4081,11 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis),
                 ),
+                if (widget.sample != null)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    child: SampleBadge(dark: isDark),
+                  ),
                 // Tappable page-indicator badge — opens "Go to page" dialog.
                 // Hidden until _totalPages is known (avoids "1 / 0" flash).
                 if (_totalPages > 0)
@@ -4526,6 +4576,11 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   /// Back: annotation menu / text selection, then search bar, then an open
   /// drawer, then the book itself.
   void _handleBack() {
+    // On a sample's last screen: back to the sample.
+    if (widget.sample?.ended ?? false) {
+      widget.sample!.backToSample();
+      return;
+    }
     final hasSelection = _contextMenuOverlay != null ||
         (_currentSelections != null && _currentSelections!.isNotEmpty);
     if (hasSelection) {
@@ -4556,18 +4611,9 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
       return;
     }
     // A plain pop (never maybePop: that would come back through the
-    // PopScope above and loop).
-    final router = GoRouter.maybeOf(context);
-    if (router != null && router.canPop()) {
-      router.pop();
-      return;
-    }
-    final navigator = Navigator.of(context);
-    if (navigator.canPop()) {
-      navigator.pop();
-    } else {
-      SystemNavigator.pop();
-    }
+    // PopScope above and loop). Opened with nothing under it (a link, a
+    // notification) it goes Home; it used to close the app.
+    AppBack.leave(context);
   }
 
   /// The toolbar (with its back button) only exists once the document is
@@ -4585,7 +4631,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
             child: Padding(
               padding: EdgeInsets.all(isTablet ? 16 : 12),
               child: GestureDetector(
-                onTap: _closeReader,
+                onTap: () => AppBack.press(context, _handleBack),
                 child: Container(
                   width: isTablet ? 44 : 36,
                   height: isTablet ? 44 : 36,
@@ -4595,7 +4641,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                         ? AppColors.darkSurface
                         : const Color(0xFFF5F5F5),
                   ),
-                  child: Icon(widget.embedded ? Icons.close : Icons.arrow_back,
+                  child: Icon(widget.embedded ? Icons.close : AppBackButton.glyph,
                       size: isTablet ? 22 : 18, color: textColor),
                 ),
               ),

@@ -36,6 +36,10 @@ class HighlightService {
     String? note,
     List<Map<String, dynamic>>? boundsData,
     String annotationType = 'highlight',
+    // Where it is in an EPUB (its CFI). Servers since 27 Nov 2026 keep it as
+    // the annotation's location; older ones ignore it. The copy in the first
+    // bounds entry stays for apps that read it from there.
+    String? location,
   }) async {
     try {
       final response = await _apiService.dio.post(
@@ -50,6 +54,7 @@ class HighlightService {
           'annotation_type': annotationType,
           if (note != null) 'note': note,
           if (boundsData != null) 'bounds_data': boundsData,
+          if (location != null) 'location': location,
         },
       );
 

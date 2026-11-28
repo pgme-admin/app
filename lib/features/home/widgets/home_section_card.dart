@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:go_router/go_router.dart';
@@ -17,6 +18,9 @@ class HomeSectionCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // An item with nothing but a title (round 7: the near-empty "Start here"
+    // cards) is a slim row with an icon instead of a large empty card.
+    if (isSparseHomeItem(item)) return _buildSimpleRow(context);
     switch (item.cardType) {
       case 'info_card':
         return _buildInfoCard(context);
@@ -37,6 +41,84 @@ class HomeSectionCard extends StatelessWidget {
       default:
         return _buildInfoCard(context);
     }
+  }
+
+  /// The slim row for an item that has only a title.
+  Widget _buildSimpleRow(BuildContext context) {
+    final isDark = Provider.of<ThemeProvider>(context).isDarkMode;
+    final isTablet = ResponsiveHelper.isTablet(context);
+    final textColor = _cardText(isDark);
+    final borderColor = parseHexColor(item.borderColor);
+    final accent = isDark ? AppColors.secondaryBlue : AppColors.primaryBlue;
+    final radius = isTablet ? 20.0 : 16.0;
+    final iconSize = isTablet ? 48.0 : 40.0;
+    final hasIcon = item.iconUrl != null && item.iconUrl!.trim().startsWith('http');
+
+    return Semantics(
+      button: _hasPrimaryAction,
+      label: item.title,
+      excludeSemantics: true,
+      child: Material(
+        color: _cardBg(isDark),
+        borderRadius: BorderRadius.circular(radius),
+        child: InkWell(
+          onTap: _hasPrimaryAction ? () => _handlePrimaryTap(context) : null,
+          borderRadius: BorderRadius.circular(radius),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 56),
+            padding: EdgeInsets.symmetric(horizontal: isTablet ? 16 : 12, vertical: 8),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(radius),
+              border: Border.all(
+                color: borderColor != Colors.transparent
+                    ? borderColor
+                    : (isDark ? Colors.white.withValues(alpha: 0.08) : const Color(0xFFE3E8F4)),
+              ),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: iconSize,
+                  height: iconSize,
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: isDark ? 0.18 : 0.10),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: hasIcon
+                      ? CachedNetworkImage(
+                          imageUrl: item.iconUrl!.trim(),
+                          fit: BoxFit.cover,
+                          errorWidget: (_, __, ___) =>
+                              Icon(homeItemIcon(item.title), color: accent, size: iconSize * 0.55),
+                        )
+                      : Icon(homeItemIcon(item.title), color: accent, size: iconSize * 0.55),
+                ),
+                SizedBox(width: isTablet ? 16 : 12),
+                Expanded(
+                  child: Text(
+                    item.title ?? '',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: 'Poppins',
+                      fontWeight: FontWeight.w500,
+                      fontSize: isTablet ? 17 : 14,
+                      height: 1.35,
+                      color: textColor,
+                    ),
+                  ),
+                ),
+                if (_hasPrimaryAction) ...[
+                  const SizedBox(width: 8),
+                  Icon(Icons.chevron_right_rounded, color: textColor.withValues(alpha: 0.5)),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   // =====================
@@ -313,6 +395,9 @@ class HomeSectionCard extends StatelessWidget {
     return GestureDetector(
       onTap: _hasPrimaryAction ? () => _handlePrimaryTap(context) : null,
       child: Container(
+        // Full row width even without a picture; text-only cards used to
+        // shrink to their title and leave the rest of the row empty.
+        width: double.infinity,
         decoration: BoxDecoration(
           color: cardBg,
           borderRadius: BorderRadius.circular(radius),
@@ -418,6 +503,8 @@ class HomeSectionCard extends StatelessWidget {
     final radius = isTablet ? 22.0 : 16.0;
 
     return Container(
+      // Full row width even without a picture (see info_card).
+      width: double.infinity,
       decoration: BoxDecoration(
         color: cardBg,
         borderRadius: BorderRadius.circular(radius),
@@ -543,8 +630,17 @@ class HomeSectionCard extends StatelessWidget {
 
     return GestureDetector(
       onTap: _hasPrimaryAction ? () => _handlePrimaryTap(context) : null,
-      child: Container(
-        height: cardHeight,
+      child: LayoutBuilder(builder: (context, constraints) {
+      // The picture keeps its 16:9 shape at the designed height on tablets.
+      // On a phone it may take at most 40% of the card: at full 16:9 it left
+      // the text about 70 pt and the button ran out of the card. The card is
+      // at least the designed height and grows when its text needs more.
+      final fullWidth = cardHeight * 16 / 9;
+      final imageWidth = isTablet || !constraints.maxWidth.isFinite
+          ? fullWidth
+          : math.min(fullWidth, constraints.maxWidth * 0.4);
+      return Container(
+        constraints: BoxConstraints(minHeight: cardHeight),
         decoration: BoxDecoration(
           color: cardBg,
           borderRadius: BorderRadius.circular(radius),
@@ -557,11 +653,13 @@ class HomeSectionCard extends StatelessWidget {
                   width: 0.5,
                 ),
         ),
-        child: Row(
+        child: IntrinsicHeight(
+          child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             if (item.imageUrl != null)
-              AspectRatio(
-                aspectRatio: 16 / 9,
+              SizedBox(
+                width: imageWidth,
                 child: _buildImage(
                   item.imageUrl!,
                   width: double.infinity,
@@ -633,8 +731,10 @@ class HomeSectionCard extends StatelessWidget {
               ),
             ),
           ],
+          ),
         ),
-      ),
+      );
+      }),
     );
   }
 
@@ -842,13 +942,15 @@ class HomeSectionCard extends StatelessWidget {
                 if (item.buttonText != null ||
                     item.secondaryButtonText != null) ...[
                   SizedBox(height: isTablet ? 14 : 10),
-                  Row(
+                  // Two long labels go onto two lines instead of running
+                  // off the banner.
+                  Wrap(
+                    spacing: isTablet ? 12 : 8,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       if (item.buttonText != null)
                         _buildPrimaryButton(context, isDark, isTablet),
-                      if (item.buttonText != null &&
-                          item.secondaryButtonText != null)
-                        SizedBox(width: isTablet ? 12 : 8),
                       if (item.secondaryButtonText != null)
                         _buildSecondaryButton(context, isDark, isTablet),
                     ],
@@ -1125,4 +1227,30 @@ class HomeSectionCard extends StatelessWidget {
       ),
     );
   }
+}
+
+/// An item with nothing to show but its title: no picture, text, tag,
+/// details or buttons. Shown as a slim row with an icon.
+bool isSparseHomeItem(HomeSectionItemModel item) {
+  bool empty(String? v) => v == null || v.trim().isEmpty;
+  return !empty(item.title) &&
+      empty(item.imageUrl) &&
+      empty(item.subtitle) &&
+      empty(item.description) &&
+      empty(item.tagLabel) &&
+      empty(item.buttonText) &&
+      empty(item.secondaryButtonText) &&
+      item.metadata.isEmpty;
+}
+
+/// A plain icon for a sparse item, from words in its title; a neutral one
+/// otherwise. Only an icon: the admin's own icon always wins.
+IconData homeItemIcon(String? title) {
+  final t = (title ?? '').toLowerCase();
+  if (RegExp(r'lecture|video|watch|class').hasMatch(t)) return Icons.play_circle_outline_rounded;
+  if (RegExp(r'community|group|join|whatsapp|telegram').hasMatch(t)) return Icons.groups_outlined;
+  if (RegExp(r'note|book|read|pdf').hasMatch(t)) return Icons.menu_book_outlined;
+  if (RegExp(r'test|quiz|question|mcq|exam').hasMatch(t)) return Icons.quiz_outlined;
+  if (RegExp(r'live|session|webinar').hasMatch(t)) return Icons.videocam_outlined;
+  return Icons.auto_awesome_outlined;
 }

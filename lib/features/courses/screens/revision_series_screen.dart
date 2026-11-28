@@ -6,14 +6,18 @@ import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/services/dashboard_service.dart';
 import 'package:pgme/core/utils/web_store_launcher.dart';
+import 'package:pgme/core/utils/package_pricing.dart';
+import 'package:pgme/features/purchase/widgets/plan_picker.dart';
 import 'package:pgme/features/purchase/widgets/combo_offer_card.dart';
 import 'package:pgme/features/purchase/widgets/combo_upgrade_sheet.dart';
+import 'package:pgme/features/purchase/widgets/purchase_states.dart';
 import 'package:pgme/core/models/series_model.dart';
 import 'package:pgme/core/models/package_model.dart';
 import 'package:pgme/features/home/providers/dashboard_provider.dart';
 import 'package:pgme/core/widgets/shimmer_widgets.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:flutter_widget_from_html_core/flutter_widget_from_html_core.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
 
 class RevisionSeriesScreen extends StatefulWidget {
   final bool isSubscribed;
@@ -34,6 +38,17 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
   final DashboardService _dashboardService = DashboardService();
   List<SeriesModel> _series = [];
   PackageModel? _theoryPackage;
+
+  /// Plan picked in the enrollment popup (position in planOptions).
+  int _dialogPlanPosition = 0;
+
+  /// Server tier index of the plan picked in the popup, if the package has
+  /// plans.
+  int? get _dialogTierIndex {
+    final options = _theoryPackage?.planOptions ?? const <PackageTier>[];
+    if (options.isEmpty) return null;
+    return options[_dialogPlanPosition.clamp(0, options.length - 1)].index;
+  }
   bool _isLoading = true;
   String? _error;
   String? _activePackageId;
@@ -83,8 +98,12 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
       final dashboardProvider = Provider.of<DashboardProvider>(context, listen: false);
       final primarySubjectId = dashboardProvider.primarySubject?.subjectId;
 
+      // Always fresh: this runs on open and on pull-to-refresh, and whether
+      // the student owns the package may have changed since (a purchase, a
+      // refund, an admin reset).
       final packages = await _dashboardService.getPackages(
         subjectId: primarySubjectId,
+        forceRefresh: true,
       );
 
       if (packages.isEmpty) {
@@ -95,9 +114,13 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
         return;
       }
 
+      // The theory package by its stable type, then by name, then the first.
       final theoryPackage = packages.firstWhere(
-        (pkg) => pkg.name.toLowerCase().contains('theory'),
-        orElse: () => packages.first,
+        (pkg) => pkg.isTheory,
+        orElse: () => packages.firstWhere(
+          (pkg) => pkg.name.toLowerCase().contains('theory'),
+          orElse: () => packages.first,
+        ),
       );
 
       _activePackageId = theoryPackage.packageId;
@@ -144,9 +167,16 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
 
       setState(() {
         _series = result.series;
-        // Update revoked status from fresh backend check
-        if (_theoryPackage != null && result.accessRevoked != _theoryPackage!.accessRevoked) {
-          _theoryPackage = _theoryPackage!.copyWith(accessRevoked: result.accessRevoked);
+        // Access from the fresh server check, both ways: a re-purchase shows
+        // as owned, and a refund or "reset to new buyer" shows as buyable,
+        // whatever an older list said.
+        if (_theoryPackage != null) {
+          _theoryPackage = _theoryPackage!.copyWith(
+            isPurchased: result.isPurchased,
+            accessRevoked: result.accessRevoked,
+            previousAccessEnded: result.previousAccessEnded,
+            previousAccessEndedAt: result.previousAccessEndedAt,
+          );
         }
         _isLoading = false;
       });
@@ -162,6 +192,7 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
     final themeProvider = Provider.of<ThemeProvider>(context, listen: false);
     final isDark = themeProvider.isDarkMode;
 
+    _dialogPlanPosition = _theoryPackage?.initialPlanPosition() ?? 0;
     final shouldEnroll = await showDialog<bool>(
       context: context,
       barrierColor: Colors.black.withValues(alpha: 0.5),
@@ -169,10 +200,16 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
     );
 
     if (shouldEnroll == true && mounted) {
+      final tier = _dialogTierIndex;
       if (WebStoreLauncher.shouldUseWebStore) {
-        WebStoreLauncher.openProductPage(context, productType: 'packages', productId: _activePackageId ?? '');
+        WebStoreLauncher.openProductPage(
+          context,
+          productType: 'packages',
+          productId: _activePackageId ?? '',
+          tierIndex: tier,
+        );
       } else {
-        context.push('/package-access?packageId=$_activePackageId&packageType=Theory');
+        context.push('/package-access?packageId=$_activePackageId&packageType=Theory${tier != null ? '&tier=$tier' : ''}');
       }
     }
   }
@@ -198,16 +235,7 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
     final packageName = _theoryPackage?.name ?? 'the Package';
     final packageDescription = _theoryPackage?.description ?? 'Unlock all content and get access to comprehensive study materials.';
     final packageFeatures = _theoryPackage?.features ?? ['Access to all content'];
-    final priceValue = _theoryPackage?.displayPrice ?? 0;
-    final priceFormatted = Platform.isIOS ? '' : '₹${priceValue.toString().replaceAllMapped(RegExp(r'(\d)(?=(\d{3})+(?!\d))'), (m) => '${m[1]},')}';
-    final durationDays = _theoryPackage?.durationDays ?? 0;
-    final durationText = durationDays >= 365
-        ? '/ ${durationDays ~/ 365} ${(durationDays ~/ 365) == 1 ? 'year' : 'years'}'
-        : durationDays >= 30
-            ? '/ ${durationDays ~/ 30} ${(durationDays ~/ 30) == 1 ? 'month' : 'months'}'
-            : durationDays > 0
-                ? '/ $durationDays ${durationDays == 1 ? 'day' : 'days'}'
-                : '';
+    final pkg = _theoryPackage;
 
     return Dialog(
       backgroundColor: Colors.transparent,
@@ -231,7 +259,12 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
                   padding: const EdgeInsets.only(top: 12, right: 12),
                   child: GestureDetector(
                     onTap: () => Navigator.of(dialogContext).pop(false),
-                    child: Icon(Icons.close, size: 24, color: secondaryTextColor),
+                    behavior: HitTestBehavior.opaque,
+                    child: SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: Center(child: Icon(Icons.close, size: 24, color: secondaryTextColor)),
+                    ),
                   ),
                 ),
               ),
@@ -282,15 +315,24 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
                         _buildFeatureCheckItem(packageFeatures[i], textColor, iconColor),
                       ],
                       const SizedBox(height: 16),
-                      Row(
-                        children: [
-                          Text(priceFormatted, style: TextStyle(fontFamily: 'Poppins', fontWeight: FontWeight.w700, fontSize: isTablet ? 30 : 24, color: textColor)),
-                          if (durationText.isNotEmpty) ...[
-                            const SizedBox(width: 8),
-                            Text(durationText, style: TextStyle(fontFamily: 'Poppins', fontWeight: FontWeight.w400, fontSize: 12, color: secondaryTextColor)),
-                          ],
-                        ],
-                      ),
+                      // Price and plan come from the package's tiers. When the
+                      // package hasn't loaded, show no price rather than a
+                      // made-up one.
+                      if (pkg != null)
+                        StatefulBuilder(
+                          builder: (context, setDialogState) => EnrollPlanSection(
+                            package: pkg,
+                            selectedPosition: _dialogPlanPosition,
+                            isDark: isDark,
+                            isTablet: isTablet,
+                            textColor: textColor,
+                            secondaryTextColor: secondaryTextColor,
+                            onSelected: (i) {
+                              _dialogPlanPosition = i;
+                              setDialogState(() {});
+                            },
+                          ),
+                        ),
                       const SizedBox(height: 16),
                         ComboOfferSection(
                           packageId: _activePackageId!,
@@ -304,7 +346,7 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
                         ),
                       SizedBox(
                         width: double.infinity,
-                        height: isTablet ? 52 : 40,
+                        height: isTablet ? 52 : 48,
                         child: ElevatedButton(
                           onPressed: () => Navigator.of(dialogContext).pop(true),
                           style: ElevatedButton.styleFrom(
@@ -318,7 +360,7 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
                       const SizedBox(height: 8),
                       SizedBox(
                         width: double.infinity,
-                        height: isTablet ? 52 : 40,
+                        height: isTablet ? 52 : 48,
                         child: OutlinedButton(
                           onPressed: () => Navigator.of(dialogContext).pop(false),
                           style: OutlinedButton.styleFrom(
@@ -379,19 +421,11 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
             ? 'Video Lectures'
             : 'Study Notes';
 
-    return BackButtonListener(
-      onBackButtonPressed: () async {
-        if (_contentMode != null) {
-          setState(() => _contentMode = null);
-          return true;
-        }
-        // On landing page — navigate to home
-        if (mounted) {
-          context.go('/home');
-        }
-        return true;
-      },
-      child: PopScope(
+    // Android Back reaches the PopScope below through ShellBackHandler, also
+    // when this page is a tab with nothing under it. (A BackButtonListener
+    // here kept priority while a lecture or notes page was pushed on top and
+    // took Back away from that page.) The on-screen back runs the same steps.
+    return PopScope(
         canPop: false,
         onPopInvokedWithResult: (didPop, _) {
           if (!didPop) {
@@ -411,19 +445,11 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
               padding: EdgeInsets.only(top: topPadding + 12, left: hPadding, right: hPadding, bottom: 12),
               child: Row(
                 children: [
-                  // Back arrow
-                  GestureDetector(
-                    onTap: () {
-                      if (isOnLanding) {
-                        context.go('/home');
-                      } else {
-                        setState(() => _contentMode = null);
-                      }
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.only(right: 12),
-                      child: Icon(Icons.arrow_back_rounded, size: isTablet ? 30 : 24, color: textColor),
-                    ),
+                  // Back: the PopScope above, back to the landing page,
+                  // then Home (the same as Android's Back).
+                  Padding(
+                    padding: const EdgeInsets.only(right: 12),
+                    child: AppBackButton(color: textColor),
                   ),
                   // Title
                   Expanded(
@@ -449,28 +475,15 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
               ),
             ),
 
-            // Revoked banner
-            if (_theoryPackage?.accessRevoked == true)
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                color: const Color(0xFFE53935).withValues(alpha: 0.1),
-                child: Row(
-                  children: [
-                    const Icon(Icons.block, size: 18, color: Color(0xFFE53935)),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        'Your access to this package has been revoked. Contact support for assistance.',
-                        style: TextStyle(
-                          fontFamily: 'Poppins',
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                          color: isDark ? const Color(0xFFEF9A9A) : const Color(0xFFB71C1C),
-                        ),
-                      ),
-                    ),
-                  ],
+            // Earlier access that ended: one quiet line. The package is
+            // buyable again like any other; content stays locked.
+            if (_theoryPackage?.earlierAccessNote != null)
+              Padding(
+                padding: EdgeInsets.fromLTRB(isTablet ? 24 : 16, 0, isTablet ? 24 : 16, 8),
+                child: EarlierAccessNote(
+                  note: _theoryPackage!.earlierAccessNote!,
+                  isDark: isDark,
+                  isTablet: isTablet,
                 ),
               ),
 
@@ -491,7 +504,6 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
             ),
           ],
         ),
-      ),
       ),
     );
   }

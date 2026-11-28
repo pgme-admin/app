@@ -1,4 +1,5 @@
 import 'package:json_annotation/json_annotation.dart';
+import 'package:pgme/core/utils/json_fields.dart';
 
 part 'workshop_model.g.dart';
 
@@ -81,6 +82,10 @@ class WorkshopFacultyModel {
   @JsonKey(name: 'photo_url')
   final String? photoUrl;
   final String? specialization;
+
+  /// Names of all their subjects, primary first.
+  @JsonKey(defaultValue: <String>[])
+  final List<String> subjects;
   final String? bio;
   final String? qualifications;
   @JsonKey(name: 'experience_years')
@@ -91,13 +96,19 @@ class WorkshopFacultyModel {
     required this.name,
     this.photoUrl,
     this.specialization,
+    this.subjects = const [],
     this.bio,
     this.qualifications,
     this.experienceYears,
   });
 
   factory WorkshopFacultyModel.fromJson(Map<String, dynamic> json) =>
-      _$WorkshopFacultyModelFromJson(json);
+      _$WorkshopFacultyModelFromJson(
+          {...json, 'subjects': facultySubjectNames(json)});
+
+  /// The specialization and subjects to show under the name.
+  List<String> get subjectLines =>
+      facultySubjectLines(specialization, subjects);
   Map<String, dynamic> toJson() => _$WorkshopFacultyModelToJson(this);
 }
 

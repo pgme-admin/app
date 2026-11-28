@@ -7,6 +7,8 @@ import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/services/dashboard_service.dart';
 import 'package:pgme/core/utils/web_store_launcher.dart';
+import 'package:pgme/core/utils/package_pricing.dart';
+import 'package:pgme/features/purchase/widgets/plan_picker.dart';
 import 'package:pgme/features/purchase/widgets/combo_offer_card.dart';
 import 'package:pgme/features/purchase/widgets/combo_upgrade_sheet.dart';
 import 'package:pgme/core/models/series_document_model.dart';
@@ -16,6 +18,7 @@ import 'package:pgme/core/widgets/shimmer_widgets.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
 import 'package:pgme/core/widgets/tutorial_section_widget.dart';
+import 'package:pgme/core/widgets/tappable.dart';
 
 class AvailableNotesScreen extends StatefulWidget {
   final String seriesId;
@@ -39,6 +42,16 @@ class _AvailableNotesScreenState extends State<AvailableNotesScreen> {
   List<SeriesDocumentModel> _documents = [];
   SeriesModel? _series;
   PackageModel? _package;
+
+  /// Plan picked in the enrollment popup (position in planOptions).
+  int _dialogPlanPosition = 0;
+
+  int? get _dialogTierIndex {
+    final options = _package?.planOptions ?? const <PackageTier>[];
+    if (options.isEmpty) return null;
+    return options[_dialogPlanPosition.clamp(0, options.length - 1)].index;
+  }
+
   bool _isLoading = true;
   String? _error;
   Set<String> _addedToLibrary = {}; // Track which documents have been added
@@ -106,6 +119,7 @@ class _AvailableNotesScreenState extends State<AvailableNotesScreen> {
     final themeProvider = Provider.of<ThemeProvider>(context, listen: false);
     final isDark = themeProvider.isDarkMode;
 
+    _dialogPlanPosition = _package?.initialPlanPosition() ?? 0;
     final shouldEnroll = await showDialog<bool>(
       context: context,
       barrierColor: Colors.black.withValues(alpha: 0.5),
@@ -113,11 +127,12 @@ class _AvailableNotesScreenState extends State<AvailableNotesScreen> {
     );
 
     if (shouldEnroll == true && mounted) {
+      final tier = _dialogTierIndex;
       if (WebStoreLauncher.shouldUseWebStore) {
         final packageId = _package?.packageId ?? _series?.packageId ?? '';
-        WebStoreLauncher.openProductPage(context, productType: 'packages', productId: packageId);
+        WebStoreLauncher.openProductPage(context, productType: 'packages', productId: packageId, tierIndex: tier);
       } else if (_package != null) {
-        context.push('/package-access?packageId=${_package!.packageId}&packageType=${_package!.type ?? 'Theory'}');
+        context.push('/package-access?packageId=${_package!.packageId}&packageType=${_package!.type ?? 'Theory'}${tier != null ? '&tier=$tier' : ''}');
       } else if (_series?.packageId != null) {
         context.push('/package-access?packageId=${_series!.packageId}');
       } else {
@@ -163,9 +178,6 @@ class _AvailableNotesScreenState extends State<AvailableNotesScreen> {
     final boxPad = isTablet ? 22.0 : 16.0;
     final boxRadius = isTablet ? 16.0 : 10.93;
     final pkgNameSize = isTablet ? 18.0 : 14.0;
-    final priceSize = isTablet ? 28.0 : 22.57;
-    final strikePriceSize = isTablet ? 19.0 : 16.0;
-    final durationSize = isTablet ? 17.0 : 14.0;
     final offerSize = isTablet ? 15.0 : 12.0;
     final btnHeight = isTablet ? 52.0 : 40.0;
     final btnFontSize = isTablet ? 19.0 : 16.0;
@@ -305,57 +317,44 @@ class _AvailableNotesScreenState extends State<AvailableNotesScreen> {
                   SizedBox(height: isTablet ? 10 : 8),
                   Divider(height: 1, color: borderColor),
                   SizedBox(height: isTablet ? 20 : 16),
-                  // Price
-                  Row(
-                    crossAxisAlignment: CrossAxisAlignment.baseline,
-                    textBaseline: TextBaseline.alphabetic,
-                    children: [
-                      if (!Platform.isIOS) ...[
-                        if (_package?.isOnSale == true && _package!.salePrice != null) ...[
-                          Text(
-                            '₹${_package!.originalPrice?.toStringAsFixed(0) ?? _package!.price.toStringAsFixed(0)}',
-                            style: TextStyle(
-                              fontFamily: 'Poppins',
-                              fontWeight: FontWeight.w400,
-                              fontSize: strikePriceSize,
-                              decoration: TextDecoration.lineThrough,
-                              color: secondaryTextColor,
-                            ),
-                          ),
-                          SizedBox(width: isTablet ? 10 : 8),
-                        ],
-                        Text(
-                          '₹${_package?.salePrice?.toStringAsFixed(0) ?? _package?.price.toStringAsFixed(0) ?? '4,999'}',
-                          style: TextStyle(
-                            fontFamily: 'Poppins',
-                            fontWeight: FontWeight.w400,
-                            fontSize: priceSize,
-                            height: 1.0,
-                            letterSpacing: -0.18,
-                            color: textColor,
-                          ),
-                        ),
-                      ],
-                      SizedBox(width: isTablet ? 10 : 8),
+                  // Price and plan come from the package's real tiers. There
+                  // used to be a hardcoded "₹4,999 / 3 months" fallback here,
+                  // shown whenever the package hadn't loaded; never invent a
+                  // price — say it is unavailable and let the next screen load it.
+                  if (_package != null) ...[
+                    StatefulBuilder(
+                      builder: (context, setDialogState) => EnrollPlanSection(
+                        package: _package!,
+                        selectedPosition: _dialogPlanPosition,
+                        isDark: isDark,
+                        isTablet: isTablet,
+                        textColor: textColor,
+                        secondaryTextColor: secondaryTextColor,
+                        onSelected: (i) {
+                          _dialogPlanPosition = i;
+                          setDialogState(() {});
+                        },
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    if (_package!.isOnSale)
                       Text(
-                        '/ ${_package?.durationDays != null ? '${(_package!.durationDays! / 30).round()} months' : '3 months'}',
+                        'Limited Time Offer',
                         style: TextStyle(
                           fontFamily: 'Poppins',
                           fontWeight: FontWeight.w400,
-                          fontSize: durationSize,
-                          color: textColor.withValues(alpha: 0.5),
+                          fontSize: offerSize,
+                          color: secondaryTextColor,
                         ),
                       ),
-                    ],
-                  ),
-                  const SizedBox(height: 4),
-                  if (_package?.isOnSale == true)
+                  ] else
                     Text(
-                      'Limited Time Offer',
+                      'Plan details are unavailable right now. Continue to see the current plans and prices.',
                       style: TextStyle(
                         fontFamily: 'Poppins',
                         fontWeight: FontWeight.w400,
                         fontSize: offerSize,
+                        height: 1.4,
                         color: secondaryTextColor,
                       ),
                     ),
@@ -513,23 +512,16 @@ class _AvailableNotesScreenState extends State<AvailableNotesScreen> {
             child: Row(
               children: [
                 // Back arrow
-                GestureDetector(
-                  onTap: () {
+                AppBackButton(
+                  color: textColor,
+                  boxSize: isTablet ? 30 : 24,
+                  onPressed: () {
                     if (context.canPop()) {
                       context.pop();
                     } else {
                       context.go('/home');
                     }
                   },
-                  child: SizedBox(
-                    width: isTablet ? 30 : 24,
-                    height: isTablet ? 30 : 24,
-                    child: Icon(
-                      Icons.arrow_back,
-                      size: isTablet ? 30 : 24,
-                      color: textColor,
-                    ),
-                  ),
                 ),
                 const Spacer(),
                 // Title

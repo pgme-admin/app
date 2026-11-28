@@ -16,6 +16,12 @@ import 'package:pgme/core/services/offline_storage_service.dart';
 import 'package:pgme/core/services/storage_service.dart';
 import 'package:pgme/core/services/user_service.dart';
 import 'package:pgme/core/services/push_notification_service.dart';
+import 'package:pgme/core/services/workshop_service.dart';
+import 'package:pgme/core/utils/package_type_slug.dart';
+import 'package:pgme/features/home/logic/continue_access_store.dart';
+import 'package:pgme/features/home/logic/for_you_plan.dart';
+import 'package:pgme/features/home/logic/live_now.dart';
+import 'package:pgme/features/sessions/server_clock.dart';
 
 class DashboardProvider with ChangeNotifier, WidgetsBindingObserver {
   final DashboardService _dashboardService = DashboardService();
@@ -29,6 +35,9 @@ class DashboardProvider with ChangeNotifier, WidgetsBindingObserver {
     // lists so the active screen (PDF viewer / video player) gets that
     // headroom back. Lists are reloaded from API on next visit to home.
     WidgetsBinding.instance.addObserver(this);
+    // The server's clock (HTTP Date header) for live-class timing, the same
+    // one the session page uses. Watching a client twice is a no-op.
+    ServerClock.attach(_apiService.dio);
   }
 
   @override
@@ -132,6 +141,154 @@ class DashboardProvider with ChangeNotifier, WidgetsBindingObserver {
   bool get hasPracticalSubscription => _hasPracticalSubscription;
   List<AccessRecordModel> get activePurchases => _activePurchases;
 
+  // ---------------------------------------------------------------------------
+  // Round 6 home: Live now card, Continue access, Workshops availability
+  // ---------------------------------------------------------------------------
+
+  final WorkshopService _workshopService = WorkshopService();
+  final ContinueAccessStore _continueAccessStore = ContinueAccessStore();
+
+  List<HomeLiveSession> _liveSessions = const [];
+  Future<void>? _liveLoad;
+  ContinueAccess? _lastWatchedAccess;
+  bool? _hasActiveWorkshop;
+  static const _firstDrawWait = Duration(seconds: 8);
+
+  /// Sessions running now or starting next, for the Live now card.
+  List<HomeLiveSession> get liveSessions => _liveSessions;
+
+  /// The server's time (from responses' `Date` header), so a phone whose
+  /// clock or time zone is wrong still shows the right state and countdown.
+  DateTime get serverNow => ServerClock.now().toUtc();
+
+  /// Null until the first answer arrives; the tile stays out until then, and
+  /// a refresh keeps the last answer, so it never flashes in and out.
+  bool? get hasActiveWorkshop => _hasActiveWorkshop;
+  bool get showWorkshops => _hasActiveWorkshop == true;
+
+  ContinueAccess? get lastWatchedAccess => _lastWatchedAccess;
+
+  /// "Continue where you left off" only for a video this student can play.
+  bool get canShowContinue =>
+      continueIsPlayable(_lastWatchedVideo, _lastWatchedAccess, serverNow);
+
+  /// What For You shows, per package type.
+  ForYouPlan get forYouPlan => planForYou(
+        packages: _packages,
+        hasTheory: _hasTheorySubscription,
+        hasPractical: _hasPracticalSubscription,
+        continuePlayable: canShowContinue,
+      );
+
+  /// The Home "Packages" section: Theory, Practical, Combo not owned.
+  List<PackageOffer> get packageOffers => planPackageOffers(
+        packages: _packages,
+        hasTheory: _hasTheorySubscription,
+        hasPractical: _hasPracticalSubscription,
+      );
+
+  /// Trailer per package type ('theory', 'practical', 'combo'), from the
+  /// package types (What We Offer used to play these).
+  Map<String, String> get packageTypeTrailers => {
+        for (final t in _packageTypes)
+          if (PackageTypeSlug.kindOf(t.name) case final String slug)
+            if ((t.trailerVideoUrl ?? '').trim().isNotEmpty) slug: t.trailerVideoUrl!.trim(),
+      };
+
+  /// Refetch the Live now sessions (class boundaries, app resume). One
+  /// request at a time; a failure keeps what is on screen.
+  Future<void> refreshLiveSessions() {
+    final running = _liveLoad;
+    if (running != null) return running;
+    final load = _loadLiveNow().whenComplete(() {
+      _liveLoad = null;
+      notifyListeners();
+    });
+    _liveLoad = load;
+    return load;
+  }
+
+  Future<void> _loadLiveNow() async {
+    try {
+      final rows = await _dashboardService.getHomeLiveSessionsRaw(limit: 10);
+      final fetchedAt = serverNow;
+      final userSubjectIds =
+          _primarySubject != null ? [_primarySubject!.subjectId] : <String>[];
+      _liveSessions = rows
+          .map((json) => HomeLiveSession.tryParse(json, fetchedAt: fetchedAt))
+          .whereType<HomeLiveSession>()
+          .where((e) {
+        // Same subject targeting the old home carousel used.
+        final s = e.session;
+        if (s.visibleTo == 'subject') {
+          if (s.visibleToSubjects.isEmpty || userSubjectIds.isEmpty) return false;
+          return s.visibleToSubjects.any(userSubjectIds.contains);
+        }
+        return true;
+      }).toList();
+    } catch (e) {
+      debugPrint('Live now: could not load sessions: $e');
+      // Keep the last answer; the card re-evaluates it against the clock and
+      // hides it once joining closes.
+    }
+  }
+
+  Future<void> _loadWorkshopAvailability() async {
+    try {
+      // The same list the Workshops screen shows, so the tile never opens an
+      // empty page.
+      final list = await _workshopService.getWorkshops(upcomingOnly: true);
+      final active = anyActiveWorkshop(list, serverNow);
+      final changed = active != _hasActiveWorkshop;
+      _hasActiveWorkshop = active;
+      // An answer that arrives after the home first drew.
+      if (changed && !_isInitialLoading) notifyListeners();
+    } catch (e) {
+      debugPrint('Workshops: availability unknown: $e');
+      // Keep the last known answer (null on the first load: tile stays out).
+    }
+  }
+
+  Future<void> _loadLastWatched() async {
+    final userId = (await _storageService.getUserId()) ?? '';
+    try {
+      final rows = await _dashboardService.getLastWatchedRaw(
+        limit: 1,
+        subjectId: _primarySubject?.subjectId,
+      );
+      if (rows.isEmpty) {
+        _lastWatchedVideo = null;
+        _lastWatchedAccess = null;
+        return;
+      }
+      final video = VideoModel.fromJson(rows.first);
+      final access = ContinueAccess.fromJson(rows.first);
+      _lastWatchedVideo = video;
+      _lastWatchedAccess = access;
+      await OfflineStorageService().saveLastWatchedVideo(video.toJson());
+      await _continueAccessStore.save(userId, video.videoId, access);
+    } catch (e) {
+      debugPrint('Last watched: offline fallback ($e)');
+      try {
+        final localJson = await OfflineStorageService().getLastWatchedVideo();
+        if (localJson == null) {
+          _lastWatchedVideo = null;
+          _lastWatchedAccess = null;
+          return;
+        }
+        final video = VideoModel.fromJson(localJson);
+        _lastWatchedVideo = video;
+        // Only what the server confirmed for this user and video; unknown
+        // means the card is not offered.
+        _lastWatchedAccess = await _continueAccessStore.lookup(userId, video.videoId);
+      } catch (localErr) {
+        debugPrint('Last watched: no usable local copy: $localErr');
+        _lastWatchedVideo = null;
+        _lastWatchedAccess = null;
+      }
+    }
+  }
+
   /// Main dashboard load method
   /// Loads primary subject first, then other sections in parallel
   Future<void> loadDashboard() async {
@@ -150,6 +307,12 @@ class DashboardProvider with ChangeNotifier, WidgetsBindingObserver {
       _loadContentSection(),
       _loadBanners(),
       _loadHomeSections(),
+      // The Live now card and the Workshops tile are decided before the home
+      // first draws, so neither appears late or flashes away. On a very slow
+      // network the home does not wait past 8 s for them; a late answer
+      // still lands when it arrives.
+      refreshLiveSessions().timeout(_firstDrawWait, onTimeout: () {}),
+      _loadWorkshopAvailability().timeout(_firstDrawWait, onTimeout: () {}),
     ], eagerError: false);
 
     // Mark initial loading as complete
@@ -210,44 +373,6 @@ class DashboardProvider with ChangeNotifier, WidgetsBindingObserver {
       debugPrint('✗ Error loading primary subject: $_subjectError');
     } finally {
       _isLoadingSubjects = false;
-    }
-  }
-
-  /// Load upcoming live sessions (multiple for carousel)
-  Future<void> _loadUpcomingSession() async {
-    _isLoadingSession = true;
-    _sessionError = null;
-
-    try {
-      debugPrint('Loading upcoming sessions...');
-
-      // Fetch upcoming/live sessions for carousel (no subject filter —
-      // users should see all live sessions regardless of their primary subject)
-      final sessions = await _dashboardService.getLiveSessions(
-        upcomingOnly: true,
-        limit: 5,
-      );
-
-      final userSubjectIds = _primarySubject != null ? [_primarySubject!.subjectId] : <String>[];
-      _upcomingSessions = sessions.where((session) {
-        if (session.visibleTo == 'subject') {
-          if (session.visibleToSubjects.isEmpty) return false;
-          if (userSubjectIds.isEmpty) return false;
-          return session.visibleToSubjects.any((id) => userSubjectIds.contains(id));
-        }
-        return true;
-      }).toList();
-
-      if (sessions.isNotEmpty) {
-        debugPrint('✓ ${sessions.length} upcoming sessions loaded');
-      } else {
-        debugPrint('⚠ No upcoming sessions');
-      }
-    } catch (e) {
-      _sessionError = e.toString().replaceAll('Exception: ', '');
-      debugPrint('✗ Error loading upcoming sessions: $_sessionError');
-    } finally {
-      _isLoadingSession = false;
     }
   }
 
@@ -369,9 +494,13 @@ class DashboardProvider with ChangeNotifier, WidgetsBindingObserver {
         );
         debugPrint('✓ ${_packages.length} packages loaded');
 
-        // Update subscription flags based on packages' isPurchased status
-        _hasTheorySubscription = _packages.any((p) => p.isPurchased && p.type?.toLowerCase() == 'theory');
-        _hasPracticalSubscription = _packages.any((p) => p.isPurchased && p.type?.toLowerCase() == 'practical');
+        // Update subscription flags based on packages' isPurchased status.
+        // By slug, not display name (an admin can rename "Theory"); an owned
+        // combo grants both halves.
+        _hasTheorySubscription =
+            _packages.any((p) => p.isPurchased && (p.isTheory || p.isCombo));
+        _hasPracticalSubscription =
+            _packages.any((p) => p.isPurchased && (p.isPractical || p.isCombo));
         debugPrint('  Theory subscription: $_hasTheorySubscription');
         debugPrint('  Practical subscription: $_hasPracticalSubscription');
       } catch (e) {
@@ -379,38 +508,14 @@ class DashboardProvider with ChangeNotifier, WidgetsBindingObserver {
         debugPrint('✗ Error loading packages: $_contentError');
       }
 
-      if (_hasActivePurchase == true) {
-        // User has active purchase - try to get last watched video
-        try {
-          final videos = await _dashboardService.getLastWatchedVideos(
-            limit: 1,
-            subjectId: _primarySubject?.subjectId,
-          );
-          if (videos.isNotEmpty) {
-            _lastWatchedVideo = videos.first;
-            debugPrint('  Last watched: ${_lastWatchedVideo!.title}');
-            // Cache locally for offline fallback
-            await OfflineStorageService()
-                .saveLastWatchedVideo(_lastWatchedVideo!.toJson());
-          }
-        } catch (e) {
-          debugPrint('⚠ Error getting watch history (trying local): $e');
-          // Offline fallback — show whatever was cached from last session
-          try {
-            final localJson =
-                await OfflineStorageService().getLastWatchedVideo();
-            if (localJson != null) {
-              _lastWatchedVideo = VideoModel.fromJson(localJson);
-              debugPrint(
-                  '  Last watched (local): ${_lastWatchedVideo!.title}');
-            }
-          } catch (localErr) {
-            debugPrint('⚠ Error loading local last watched: $localErr');
-          }
-        }
-      } else {
-        // No active purchase - load package types for "What We Offer" section
-        _lastWatchedVideo = null;
+      // Last watched for everyone: a student who owns nothing may still have
+      // watched a free video. Whether it is offered is decided per video
+      // (canShowContinue), never by "has any purchase".
+      await _loadLastWatched();
+
+      {
+        // Package types for every student: their trailers play from the Home
+        // Packages cards (What We Offer showed them to non-buyers only).
         try {
           debugPrint('Loading package types for What We Offer section...');
           _packageTypes = await _dashboardService.getPackageTypes();
@@ -478,7 +583,12 @@ class DashboardProvider with ChangeNotifier, WidgetsBindingObserver {
   /// changes) so the home screen shows the correct last-watched title and
   /// remaining time without a full dashboard reload.
   void updateLastWatchedLocally(VideoModel video) {
+    // The player only saves after the video actually loaded, so it was
+    // playable just now. Keep what the server said about the same video.
+    final previous =
+        _lastWatchedVideo?.videoId == video.videoId ? _lastWatchedAccess : null;
     _lastWatchedVideo = video;
+    _lastWatchedAccess = (previous ?? ContinueAccess.unknown).markPlayed();
     notifyListeners();
   }
 
@@ -492,7 +602,7 @@ class DashboardProvider with ChangeNotifier, WidgetsBindingObserver {
   /// Retry loading upcoming session
   Future<void> retrySession() async {
     debugPrint('=== Retrying upcoming session ===');
-    // await _loadUpcomingSession(); // Disabled: live sessions now shown via banners
+    await refreshLiveSessions();
     notifyListeners();
   }
 
@@ -564,7 +674,7 @@ class DashboardProvider with ChangeNotifier, WidgetsBindingObserver {
 
       // Reload all subject-dependent sections in parallel
       await Future.wait([
-        // _loadUpcomingSession(), // Disabled: live sessions now shown via banners
+        refreshLiveSessions(), // Live now card (subject targeting)
         _loadContentSection(),
         _loadFacultyList(),
       ]);
@@ -609,7 +719,7 @@ class DashboardProvider with ChangeNotifier, WidgetsBindingObserver {
 
       // Reload sessions, content, and faculty with new subject
       await Future.wait([
-        // _loadUpcomingSession(), // Disabled: live sessions now shown via banners
+        refreshLiveSessions(), // Live now card (subject targeting)
         _loadContentSection(),
         _loadFacultyList(),
       ]);
@@ -655,6 +765,10 @@ class DashboardProvider with ChangeNotifier, WidgetsBindingObserver {
     _hasTheorySubscription = false;
     _hasPracticalSubscription = false;
     _activePurchases = [];
+
+    _lastWatchedAccess = null;
+    _liveSessions = const [];
+    _hasActiveWorkshop = null;
 
     _dashboardService.clearCache();
 

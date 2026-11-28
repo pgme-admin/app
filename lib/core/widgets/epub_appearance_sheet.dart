@@ -33,7 +33,14 @@ Future<void> showEpubAppearanceSheet(
   required ValueChanged<EpubReadingFont> onReadingFontChanged,
   required ValueChanged<EpubLineSpacing> onLineSpacingChanged,
   required ValueChanged<EpubPageTurn> onPageTurnChanged,
+  // The reader beside a video: orientation and page spreads belong to the
+  // video screen there, so these two are kept for the full-screen reader.
+  bool layoutAppliesFullScreenOnly = false,
+  // False where the reader never turns sideways anyway (Android phones keep
+  // the whole app upright); the portrait lock then says so.
+  bool readerCanRotate = true,
 }) {
+  const fullScreenOnly = Text('Applies when reading full screen');
   var size = fontSize.toDouble();
   var twoPages = twoPageLayout;
   var scroll = isScrollMode;
@@ -221,18 +228,17 @@ Future<void> showEpubAppearanceSheet(
                             const Icon(Icons.brightness_high, size: 20),
                           ]),
                           const SizedBox(height: 20),
-                          Text('Navigation',
+                          Text('Turning pages',
                               style: Theme.of(context).textTheme.titleSmall),
+                          const SizedBox(height: 2),
+                          Text('Choose how the next page appears',
+                              style: Theme.of(context).textTheme.bodySmall),
                           const SizedBox(height: 8),
                           Wrap(spacing: 8, runSpacing: 8, children: [
                             for (final (value, label, icon) in [
                               (EpubPageTurn.slide, 'Slide', Icons.swipe),
                               if (supportsAnimatedPageTurns) ...[
-                                (
-                                  EpubPageTurn.curl,
-                                  'Curl',
-                                  Icons.auto_stories
-                                ),
+                                (EpubPageTurn.curl, 'Curl', Icons.auto_stories),
                                 (
                                   EpubPageTurn.fastFade,
                                   'Fast fade',
@@ -267,12 +273,20 @@ Future<void> showEpubAppearanceSheet(
                               },
                             ),
                           ]),
+                          const SizedBox(height: 10),
+                          EpubPageTurnHint(
+                            scroll: scroll,
+                            pageTurn: turn,
+                            accentColor: accentColor,
+                          ),
                           if (isTablet)
                             SwitchListTile.adaptive(
                               contentPadding: EdgeInsets.zero,
                               title: const Text('Two-page layout'),
-                              subtitle: const Text(
-                                  'Show facing pages when space allows'),
+                              subtitle: layoutAppliesFullScreenOnly
+                                  ? fullScreenOnly
+                                  : const Text(
+                                      'Show facing pages when space allows'),
                               activeTrackColor: accentColor,
                               value: twoPages,
                               onChanged: (value) {
@@ -282,7 +296,21 @@ Future<void> showEpubAppearanceSheet(
                             ),
                           SwitchListTile.adaptive(
                             contentPadding: EdgeInsets.zero,
+                            secondary: Icon(Icons.screen_lock_portrait,
+                                color: accentColor),
                             title: const Text('Lock reader to portrait'),
+                            subtitle: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(readerCanRotate
+                                    ? 'Keeps the book upright when you turn '
+                                        'the phone sideways or read lying down.'
+                                    : 'This phone always shows the book '
+                                        'upright. The lock matters on a '
+                                        'tablet, which can turn sideways.'),
+                                if (layoutAppliesFullScreenOnly) fullScreenOnly,
+                              ],
+                            ),
                             activeTrackColor: accentColor,
                             value: lock,
                             onChanged: (value) {
@@ -292,10 +320,14 @@ Future<void> showEpubAppearanceSheet(
                           ),
                           SwitchListTile.adaptive(
                             contentPadding: EdgeInsets.zero,
+                            secondary: EpubLineGuidePreview(
+                                accentColor: accentColor, dark: dark),
                             title: const Text('Line guide'),
                             subtitle: const Text(
-                                'Keeps your eyes on a few lines and dims the '
-                                'rest. Tap any line to move it there.'),
+                                'A clear strip over the lines you are '
+                                'reading; the rest of the page is dimmed. '
+                                'To move it, tap the line you want, or use '
+                                'the arrows on its handle.'),
                             activeTrackColor: accentColor,
                             value: guide,
                             onChanged: (value) {
@@ -342,4 +374,126 @@ Future<void> showEpubAppearanceSheet(
       },
     ),
   );
+}
+
+/// One line under the page-turn choices: what the chosen mode looks like
+/// and how to turn a page with it.
+class EpubPageTurnHint extends StatelessWidget {
+  const EpubPageTurnHint({
+    super.key,
+    required this.scroll,
+    required this.pageTurn,
+    required this.accentColor,
+  });
+
+  final bool scroll;
+  final EpubPageTurn pageTurn;
+  final Color accentColor;
+
+  /// The text for a mode (also used by tests).
+  static String textFor({required bool scroll, required EpubPageTurn turn}) {
+    if (scroll) {
+      return 'Scroll: each chapter is one long page. Drag up and down to '
+          'read, like a web page.';
+    }
+    // Full screen (controls hidden): a tap only brings the controls back
+    // (round 7, epubTapAction), so edge taps and arrows work while they show.
+    const how = 'Swipe left or right. While the reader buttons are showing, '
+        'you can also tap the left or right edge of the page or use the '
+        'arrows at the sides.';
+    return switch (turn) {
+      EpubPageTurn.slide => 'Slide: the page slides away sideways. $how',
+      EpubPageTurn.curl => 'Curl: the page curls over like a paper book. $how',
+      EpubPageTurn.fastFade =>
+        'Fast fade: the next page fades in quickly. $how',
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final style = Theme.of(context).textTheme.bodySmall;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 1),
+          child: Icon(scroll ? Icons.swap_vert : Icons.swap_horiz,
+              size: 16, color: accentColor),
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(textFor(scroll: scroll, turn: pageTurn), style: style),
+        ),
+      ],
+    );
+  }
+}
+
+/// A small picture of the line guide: a few lines of text, dimmed except a
+/// clear strip over two of them.
+class EpubLineGuidePreview extends StatelessWidget {
+  const EpubLineGuidePreview({
+    super.key,
+    required this.accentColor,
+    required this.dark,
+  });
+
+  final Color accentColor;
+  final bool dark;
+
+  @override
+  Widget build(BuildContext context) {
+    return ExcludeSemantics(
+      child: SizedBox(
+        width: 36,
+        height: 30,
+        child:
+            CustomPaint(painter: _LineGuidePreviewPainter(accentColor, dark)),
+      ),
+    );
+  }
+}
+
+class _LineGuidePreviewPainter extends CustomPainter {
+  const _LineGuidePreviewPainter(this.accent, this.dark);
+
+  final Color accent;
+  final bool dark;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final ink = dark ? Colors.white70 : Colors.black54;
+    final line = Paint()
+      ..color = ink
+      ..strokeWidth = 2
+      ..strokeCap = StrokeCap.round;
+    const rows = 5;
+    final gap = size.height / rows;
+    for (var i = 0; i < rows; i++) {
+      final y = gap * (i + 0.5);
+      final end = i == rows - 1 ? size.width * 0.6 : size.width - 2;
+      canvas.drawLine(Offset(2, y), Offset(end, y), line);
+    }
+    // Dim everything but rows 2 and 3, as the guide does.
+    final band = Rect.fromLTWH(0, gap * 1.1, size.width, gap * 1.8);
+    final shade = Path()
+      ..fillType = PathFillType.evenOdd
+      ..addRect(Offset.zero & size)
+      ..addRRect(RRect.fromRectAndRadius(band, const Radius.circular(3)));
+    canvas.drawPath(
+        shade,
+        Paint()
+          ..color = (dark ? Colors.black : const Color(0xFF1C1C1E))
+              .withValues(alpha: 0.45));
+    canvas.drawRRect(
+        RRect.fromRectAndRadius(band, const Radius.circular(3)),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.2
+          ..color = accent);
+  }
+
+  @override
+  bool shouldRepaint(covariant _LineGuidePreviewPainter old) =>
+      old.accent != accent || old.dark != dark;
 }

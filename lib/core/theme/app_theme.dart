@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
 
 class AppColors {
   // Primary Colors from Design System
@@ -41,6 +42,14 @@ class AppColors {
 }
 
 class AppTheme {
+  static final ActionIconThemeData _actionIcons = ActionIconThemeData(
+    backButtonIconBuilder: (context) => const Icon(
+      AppBackButton.glyph,
+      size: AppBackButton.glyphSize,
+      semanticLabel: 'Back',
+    ),
+  );
+
   static ThemeData get lightTheme {
     return ThemeData(
       useMaterial3: true,
@@ -56,6 +65,10 @@ class AppTheme {
       ),
       scaffoldBackgroundColor: AppColors.background,
       fontFamily: 'Inter',
+
+      // The automatic back button of every AppBar (and any BackButton) uses
+      // the app's one back glyph, the same as AppBackButton.
+      actionIconTheme: _actionIcons,
 
       // AppBar Theme
       appBarTheme: const AppBarTheme(
@@ -263,6 +276,10 @@ class AppTheme {
       ),
       scaffoldBackgroundColor: AppColors.darkBackground,
       fontFamily: 'Inter',
+
+      // The automatic back button of every AppBar (and any BackButton) uses
+      // the app's one back glyph, the same as AppBackButton.
+      actionIconTheme: _actionIcons,
 
       // AppBar Theme
       appBarTheme: const AppBarTheme(

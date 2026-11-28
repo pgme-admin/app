@@ -48,6 +48,9 @@ SessionAccessStatus _$SessionAccessStatusFromJson(Map<String, dynamic> json) =>
       compareAtPrice: json['compare_at_price'] as num?,
       purchaseId: json['purchase_id'] as String?,
       purchasedAt: json['purchased_at'] as String?,
+      accessMode: json['access_mode'] as String? ?? 'everyone',
+      included: json['included'] as bool? ?? false,
+      reasonCode: json['reason_code'] as String?,
     );
 
 Map<String, dynamic> _$SessionAccessStatusToJson(
@@ -59,6 +62,9 @@ Map<String, dynamic> _$SessionAccessStatusToJson(
       'compare_at_price': instance.compareAtPrice,
       'purchase_id': instance.purchaseId,
       'purchased_at': instance.purchasedAt,
+      'access_mode': instance.accessMode,
+      'included': instance.included,
+      'reason_code': instance.reasonCode,
     };
 
 SessionAccessResponse _$SessionAccessResponseFromJson(

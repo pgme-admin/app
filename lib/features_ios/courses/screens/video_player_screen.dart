@@ -21,7 +21,7 @@ import 'package:pgme/features_ios/home/providers/dashboard_provider.dart';
 import 'package:pgme/core/providers/mini_player_provider.dart';
 import 'package:pgme/core/services/memory_monitor.dart';
 import 'package:pgme/features/courses/widgets/document_picker_sheet.dart';
-import 'package:pgme/features/courses/widgets/inline_pdf_viewer_pdfrx.dart';
+import 'package:pgme/features_ios/courses/widgets/split_document_reader.dart';
 import 'package:pgme/core/models/selectable_document.dart';
 import 'package:pgme/core/widgets/resizable_split_view.dart';
 
@@ -106,7 +106,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
   // changes / divider drags so BetterPlayer and SfPdfViewer are NOT recreated
   // (which previously caused ANRs on tablets).
   final GlobalKey _splitVideoKey = GlobalKey(debugLabel: 'split-video');
-  final GlobalKey _splitPdfKey = GlobalKey(debugLabel: 'split-pdf');
+  // One per opened document (PDF or EPUB), so another document gets a new
+  // reader while a rotation keeps the open one.
+  GlobalKey _splitPdfKey = GlobalKey(debugLabel: 'split-pdf');
   // Split-view memory coordination: while the PDF is downloading + Syncfusion
   // is parsing it (the heavy-allocation phase), pause the video so ExoPlayer
   // doesn't compete for CPU/heap. Once the PDF reports ready, both run
@@ -1027,14 +1029,20 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
           // is what triggers the OOM/ANR on mid-tier tablets. The controller
           // stays ALIVE so we can resume instantly on onPdfReady with no
           // codec re-init penalty (which fails on Snapdragon 4xx chips).
-          debugPrint(
-              '[SPLIT-MEM] Split opening: pausing video while PDF loads');
+          // An EPUB is a small file shown by a web view: the video keeps
+          // playing while it opens.
           MemoryMonitor.instance.logNow('split-open');
-          _playerController?.pause();
+          if (!doc.isEpub) {
+            debugPrint(
+                '[SPLIT-MEM] Split opening: pausing video while PDF loads');
+            _playerController?.pause();
+          }
           setState(() {
             _activeDocument = doc;
             _isSplitViewActive = true;
-            _pdfLoadingInSplit = true;
+            _pdfLoadingInSplit = !doc.isEpub;
+            _splitPdfKey = GlobalKey(
+                debugLabel: 'split-${doc.format.name}-${doc.id}');
           });
         },
       ),
@@ -1077,13 +1085,20 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
           initialRatio: 0.4,
           minRatio: 0.25,
           maxRatio: 0.75,
+          // Side by side (landscape), keep the reader pane wide enough for
+          // its toolbar and bottom bar (as in the main app's split view);
+          // under the video, an EPUB pane keeps room for its tools and text.
+          minSecondExtent: splitReaderMinExtent(_activeDocument!, axis),
           firstChild: KeyedSubtree(
             key: _splitVideoKey,
             child: _buildSplitPlayerArea(),
           ),
-          secondChild: InlinePdfViewerPdfrx(
+          // PDF: the inline pdfrx viewer; EPUB: the EPUB reader in embedded
+          // mode (highlight, underline, notes, bookmarks, search). Closing
+          // the pane disposes it.
+          secondChild: buildSplitDocumentReader(
+            _activeDocument!,
             key: _splitPdfKey,
-            document: _activeDocument!,
             onClose: _closeSplitView,
             onPdfReady: _onPdfReadyInSplit,
           ),
@@ -1163,6 +1178,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
       },
       child: Scaffold(
         backgroundColor: Colors.black,
+        // An EPUB beside the video must not change size when a keyboard
+        // opens (it would re-lay out its pages): its note editor and search
+        // bar sit above the keyboard instead, as in the full-screen reader.
+        resizeToAvoidBottomInset:
+            !(_isSplitViewActive && (_activeDocument?.isEpub ?? false)),
         body: SafeArea(
           child: _isSplitViewActive && _activeDocument != null
               ? _buildSplitView()

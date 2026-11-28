@@ -11,6 +11,7 @@ import 'package:pgme/core_ios/models/package_model.dart';
 import 'package:pgme/features_ios/home/providers/dashboard_provider.dart';
 import 'package:pgme/core_ios/widgets/shimmer_widgets.dart';
 import 'package:pgme/core_ios/utils/responsive_helper.dart';
+import 'package:pgme/features_ios/purchase/widgets/purchase_states.dart';
 import 'package:flutter_widget_from_html_core/flutter_widget_from_html_core.dart';
 
 class RevisionSeriesScreen extends StatefulWidget {
@@ -39,6 +40,16 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
   // null = landing page, 'lectures' or 'documents' = series list
   String? _contentMode;
 
+  /// Set when this screen sends the student to the web store. The shared
+  /// "awaiting purchase" flag is consumed by the home shell first, so this
+  /// screen remembers on its own and reloads (unlocks) when they come back.
+  bool _sentToWebStore = false;
+
+  void _openWebStore() {
+    _sentToWebStore = true;
+    WebStoreLauncher.openProductPage(context, productType: 'packages', productId: _activePackageId ?? '');
+  }
+
   @override
   void initState() {
     super.initState();
@@ -56,7 +67,8 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
     if (state == AppLifecycleState.resumed &&
-        WebStoreLauncher.awaitingExternalPurchase) {
+        (_sentToWebStore || WebStoreLauncher.awaitingExternalPurchase)) {
+      _sentToWebStore = false;
       WebStoreLauncher.clearAwaitingPurchase();
       _initializeAndLoad();
     }
@@ -81,8 +93,11 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
       final dashboardProvider = Provider.of<DashboardProvider>(context, listen: false);
       final primarySubjectId = dashboardProvider.primarySubject?.subjectId;
 
+      // Always fresh: this runs on open, on pull-to-refresh and on return
+      // from the web store, and ownership may have changed since.
       final packages = await _dashboardService.getPackages(
         subjectId: primarySubjectId,
+        forceRefresh: true,
       );
 
       if (packages.isEmpty) {
@@ -93,9 +108,13 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
         return;
       }
 
+      // The theory package by its stable type, then by name, then the first.
       final theoryPackage = packages.firstWhere(
-        (pkg) => pkg.name.toLowerCase().contains('theory'),
-        orElse: () => packages.first,
+        (pkg) => pkg.isTheory,
+        orElse: () => packages.firstWhere(
+          (pkg) => pkg.name.toLowerCase().contains('theory'),
+          orElse: () => packages.first,
+        ),
       );
 
       _activePackageId = theoryPackage.packageId;
@@ -142,9 +161,16 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
 
       setState(() {
         _series = result.series;
-        // Update revoked status from fresh backend check
-        if (_theoryPackage != null && result.accessRevoked != _theoryPackage!.accessRevoked) {
-          _theoryPackage = _theoryPackage!.copyWith(accessRevoked: result.accessRevoked);
+        // Access from the fresh server check, both ways: a purchase on the
+        // web store shows as owned, and a refund or "reset to new buyer"
+        // shows as not owned, whatever an older list said.
+        if (_theoryPackage != null) {
+          _theoryPackage = _theoryPackage!.copyWith(
+            isPurchased: result.isPurchased,
+            accessRevoked: result.accessRevoked,
+            previousAccessEnded: result.previousAccessEnded,
+            previousAccessEndedAt: result.previousAccessEndedAt,
+          );
         }
         _isLoading = false;
       });
@@ -168,7 +194,7 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
 
     if (shouldEnroll == true && mounted) {
       if (WebStoreLauncher.shouldUseWebStore) {
-        WebStoreLauncher.openProductPage(context, productType: 'packages', productId: _activePackageId ?? '');
+        _openWebStore();
       } else {
         context.push('/package-access?packageId=$_activePackageId&packageType=Theory');
       }
@@ -220,7 +246,12 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
                   padding: const EdgeInsets.only(top: 12, right: 12),
                   child: GestureDetector(
                     onTap: () => Navigator.of(dialogContext).pop(false),
-                    child: Icon(Icons.close, size: 24, color: secondaryTextColor),
+                    behavior: HitTestBehavior.opaque,
+                    child: SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: Center(child: Icon(Icons.close, size: 24, color: secondaryTextColor)),
+                    ),
                   ),
                 ),
               ),
@@ -283,7 +314,7 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
                       const SizedBox(height: 16),
                       SizedBox(
                         width: double.infinity,
-                        height: isTablet ? 52 : 40,
+                        height: isTablet ? 52 : 48,
                         child: ElevatedButton(
                           onPressed: () => Navigator.of(dialogContext).pop(true),
                           style: ElevatedButton.styleFrom(
@@ -297,7 +328,7 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
                       const SizedBox(height: 8),
                       SizedBox(
                         width: double.infinity,
-                        height: isTablet ? 52 : 40,
+                        height: isTablet ? 52 : 48,
                         child: OutlinedButton(
                           onPressed: () => Navigator.of(dialogContext).pop(false),
                           style: OutlinedButton.styleFrom(
@@ -429,28 +460,15 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
               ),
             ),
 
-            // Revoked banner
-            if (_theoryPackage?.accessRevoked == true)
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                color: const Color(0xFFE53935).withValues(alpha: 0.1),
-                child: Row(
-                  children: [
-                    const Icon(Icons.block, size: 18, color: Color(0xFFE53935)),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        'Your access to this package has been revoked. Contact support for assistance.',
-                        style: TextStyle(
-                          fontFamily: 'Poppins',
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                          color: isDark ? const Color(0xFFEF9A9A) : const Color(0xFFB71C1C),
-                        ),
-                      ),
-                    ),
-                  ],
+            // Earlier access that ended: one quiet line. The package is
+            // offered again like any other; content stays locked.
+            if (_theoryPackage?.earlierAccessNote != null)
+              Padding(
+                padding: EdgeInsets.fromLTRB(isTablet ? 24 : 16, 0, isTablet ? 24 : 16, 8),
+                child: EarlierAccessNote(
+                  note: _theoryPackage!.earlierAccessNote!,
+                  isDark: isDark,
+                  isTablet: isTablet,
                 ),
               ),
 
@@ -895,7 +913,7 @@ class _RevisionSeriesScreenState extends State<RevisionSeriesScreen>
       child: ElevatedButton(
         onPressed: () {
           if (WebStoreLauncher.shouldUseWebStore) {
-            WebStoreLauncher.openProductPage(context, productType: 'packages', productId: _activePackageId ?? '');
+            _openWebStore();
           } else {
             context.push('/package-access?packageId=$_activePackageId&packageType=Theory');
           }

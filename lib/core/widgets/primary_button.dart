@@ -59,12 +59,20 @@ class PrimaryButton extends StatelessWidget {
                     Icon(icon, size: isTablet ? 24 : 20),
                     SizedBox(width: isTablet ? 10 : 8),
                   ],
-                  Text(
-                    text,
-                    style: TextStyle(
-                      fontSize: isTablet ? 18 : 16,
-                      fontWeight: FontWeight.w600,
-                      color: Colors.white,
+                  // One line; shrinks slightly instead of overflowing on a
+                  // narrow phone with large system text.
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        text,
+                        maxLines: 1,
+                        style: TextStyle(
+                          fontSize: isTablet ? 18 : 16,
+                          fontWeight: FontWeight.w600,
+                          color: Colors.white,
+                        ),
+                      ),
                     ),
                   ),
                 ],
@@ -116,12 +124,18 @@ class SecondaryButton extends StatelessWidget {
               Icon(icon, size: isTablet ? 24 : 20),
               SizedBox(width: isTablet ? 10 : 8),
             ],
-            Text(
-              text,
-              style: TextStyle(
-                fontSize: isTablet ? 18 : 16,
-                fontWeight: FontWeight.w600,
-                color: AppColors.primaryBlue,
+            Flexible(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  text,
+                  maxLines: 1,
+                  style: TextStyle(
+                    fontSize: isTablet ? 18 : 16,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.primaryBlue,
+                  ),
+                ),
               ),
             ),
           ],

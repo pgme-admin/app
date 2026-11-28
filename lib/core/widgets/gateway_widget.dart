@@ -5,6 +5,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'package:pgme/core/constants/api_constants.dart';
 import 'package:pgme/core/models/gateway_models.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
+import 'package:pgme/core/widgets/app_dialog.dart';
 
 class GatewayWidget extends StatefulWidget {
   final GatewaySession paymentSession;
@@ -137,7 +138,38 @@ class _GatewayWidgetState extends State<GatewayWidget> {
     }
   }
 
+  /// True while "Leave payment?" is on screen.
+  bool _askingToLeave = false;
+
+  /// Back (Android), the close button, or anything else asking this page to
+  /// close: asks first, so a payment under way (in a UPI or bank app) is not
+  /// dropped by accident. Leaving returns no result, as Back always did.
+  Future<void> _confirmLeave() async {
+    if (_askingToLeave) return;
+    _askingToLeave = true;
+    var leave = false;
+    await showAppDialog(
+      context,
+      title: 'Leave payment?',
+      message: 'If you have started paying, for example in your UPI app, '
+          'stay on this page until the payment is confirmed.',
+      type: AppDialogType.warning,
+      actionLabel: 'Leave',
+      buttonText: 'Stay',
+      onAction: () => leave = true,
+    );
+    _askingToLeave = false;
+    if (leave && mounted) Navigator.of(context).pop();
+  }
+
   void _handlePaymentResponse(String message) {
+    // The answer can arrive while "Leave payment?" is open (the student came
+    // back from the UPI app and pressed Back): close the question first, so
+    // the caller's pop closes this page and the result is not lost.
+    if (_askingToLeave) {
+      _askingToLeave = false;
+      Navigator.of(context, rootNavigator: true).pop();
+    }
     try {
       debugPrint('Parsing gateway response: $message');
       final Map<String, dynamic> data = json.decode(message);
@@ -167,7 +199,12 @@ class _GatewayWidgetState extends State<GatewayWidget> {
   Widget build(BuildContext context) {
     final isTablet = ResponsiveHelper.isTablet(context);
 
-    return Scaffold(
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _confirmLeave();
+      },
+      child: Scaffold(
       appBar: AppBar(
         title: Text(
           'Continue',
@@ -175,6 +212,14 @@ class _GatewayWidgetState extends State<GatewayWidget> {
         ),
         toolbarHeight: isTablet ? 64 : null,
         automaticallyImplyLeading: false,
+        // A full-screen payment page closes with X (it slides up, as on iOS),
+        // through the same question as Back. Without it iOS had no way out
+        // when the page did not load.
+        leading: IconButton(
+          icon: const Icon(Icons.close),
+          tooltip: 'Close',
+          onPressed: _confirmLeave,
+        ),
         elevation: 0,
       ),
       body: Stack(
@@ -208,6 +253,7 @@ class _GatewayWidgetState extends State<GatewayWidget> {
             ),
         ],
       ),
+    ),
     );
   }
 }

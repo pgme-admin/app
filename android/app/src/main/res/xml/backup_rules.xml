@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and older backups. Downloaded lessons (paid videos, PDFs, EPUBs)
+     can be downloaded again and must not leave the app in a backup.
+     Everything else keeps the default behaviour. -->
+<full-backup-content>
+    <exclude domain="root" path="app_flutter/pgme_downloads/" />
+</full-backup-content>

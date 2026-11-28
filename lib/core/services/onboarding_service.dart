@@ -96,10 +96,27 @@ class OnboardingService {
       }
     } on DioException catch (e) {
       debugPrint('Complete onboarding DioException: ${e.response?.data}');
+      final data = e.response?.data;
+      if (data is Map && data['error_code'] == 'PROFILE_INCOMPLETE') {
+        throw ProfileIncompleteException(_apiService.getErrorMessage(e));
+      }
       throw Exception(_apiService.getErrorMessage(e));
     } catch (e) {
+      if (e is ProfileIncompleteException) rethrow;
       debugPrint('Complete onboarding error: $e');
       throw Exception(e.toString().replaceAll('Exception: ', ''));
     }
   }
+}
+
+/// The server will not finish onboarding because required profile details are
+/// missing (`PROFILE_INCOMPLETE`). Happens when a student closed the app after
+/// OTP but before the profile form, and the splash sent them on to subject
+/// selection: the caller sends them to the profile form instead of a dead end.
+class ProfileIncompleteException implements Exception {
+  final String message;
+  ProfileIncompleteException(this.message);
+
+  @override
+  String toString() => message;
 }

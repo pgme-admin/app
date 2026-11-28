@@ -1,5 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:pgme/core/routes/app_page.dart';
+import 'package:pgme/core/routes/deep_links.dart';
+import 'package:pgme/features/auth/providers/auth_provider.dart';
 import 'package:pgme/core/widgets/shell_back_handler.dart';
 import 'package:pgme/core/widgets/in_app_notification.dart';
 import 'package:pgme/features/splash/screens/splash_screen.dart';
@@ -10,6 +16,7 @@ import 'package:pgme/features/auth/screens/login_screen.dart';
 import 'package:pgme/features/auth/screens/otp_verification_screen.dart';
 import 'package:pgme/features/auth/screens/data_collection_screen.dart';
 import 'package:pgme/features/auth/screens/multiple_logins_screen.dart';
+import 'package:pgme/features/auth/screens/device_limit_screen.dart';
 import 'package:pgme/features/home/screens/main_screen.dart';
 import 'package:pgme/features/courses/screens/course_detail_screen.dart';
 import 'package:pgme/features/courses/screens/lecture_video_screen.dart';
@@ -50,6 +57,7 @@ import 'package:pgme/features/settings/screens/privacy_policy_screen.dart';
 import 'package:pgme/features/settings/screens/refund_policy_screen.dart';
 import 'package:pgme/features/settings/screens/downloads_screen.dart';
 import 'package:pgme/core/utils/pdf_engine_policy.dart';
+import 'package:pgme/features/notes/screens/ebook_sample_screen.dart';
 import 'package:pgme/features/notes/screens/epub_viewer_screen.dart';
 import 'package:pgme/features/auth/screens/map_address_picker_screen.dart';
 import 'package:provider/provider.dart';
@@ -78,11 +86,100 @@ class AppRouter {
     return 0;
   }
 
+  /// The location on screen, '' before the first one.
+  static String _currentLocation() {
+    try {
+      final current = router.routerDelegate.currentConfiguration;
+      return current.isEmpty ? '' : current.uri.toString();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// A web-store link given to the app (universal link / App Link, cold or
+  /// warm start): see deep_links.dart.
+  static String _openWebLink(BuildContext context, DeepLinkTarget target) {
+    DeepLinkSession? session;
+    try {
+      final auth = Provider.of<AuthProvider>(context, listen: false);
+      session = DeepLinkSession(
+        signedIn: auth.isAuthenticated,
+        onboarded: auth.onboardingCompleted,
+        otherDeviceCheckPending: auth.hasMultipleSessions,
+      );
+    } catch (_) {
+      // Providers not mounted yet: treated as still starting.
+    }
+    final decision = decideDeepLink(target, _currentLocation(), session);
+    final hold = decision.hold;
+    if (hold != null) DeepLinkPending.hold(hold);
+    final web = decision.openInBrowser;
+    if (web != null) {
+      Timer.run(() => unawaited(
+          launchUrl(web, mode: LaunchMode.externalApplication)
+              .catchError((_) => false)));
+    }
+    debugPrint('Web link: $target -> ${decision.redirect}'
+        '${hold != null ? ' (then $hold)' : ''}');
+    return decision.redirect;
+  }
+
+  /// Opens a held web link on top of Home, so Back returns Home.
+  static void _openHeldLink() {
+    final location = DeepLinkPending.take();
+    if (location == null) return;
+    Timer.run(() {
+      try {
+        router.push(location);
+      } catch (e) {
+        debugPrint('Web link not opened: $e');
+      }
+    });
+  }
+
+  /// The tab shell's navigator. ShellBackHandler asks the page on it before
+  /// sending Back Home (a step back inside the page, unsaved changes).
+  static final GlobalKey<NavigatorState> shellNavigatorKey =
+      GlobalKey<NavigatorState>(debugLabel: 'shell');
+
+  /// Every route's page: see [AppPage] for the transitions, the iOS swipe
+  /// back and [AloneBack].
+  static Page<Object?> _page(
+    GoRouterState state,
+    Widget child, {
+    AppTransition transition = AppTransition.slide,
+    bool iosSwipeBack = true,
+    AloneBack aloneBack = AloneBack.none,
+  }) =>
+      AppPage<Object?>(
+        key: state.pageKey,
+        child: child,
+        transition: transition,
+        iosSwipeBack: iosSwipeBack,
+        aloneBack: aloneBack,
+      );
+
+  /// Opens a notification's screen on top of Home, so Back and the iOS swipe
+  /// return Home (it used to replace Home, leaving nothing to go back to).
+  static void _openOnHome(String location) {
+    Timer.run(() {
+      try {
+        router.push(location);
+      } catch (e) {
+        debugPrint('Notification link not opened: $e');
+      }
+    });
+  }
+
   static final GoRouter router = GoRouter(
     navigatorKey: navigatorKey,
     initialLocation: '/',
     debugLogDiagnostics: true,
     redirect: (context, state) {
+      // A web-store link (https): mapped to the app screen it stands for.
+      final webLink = DeepLinks.resolve(state.uri);
+      if (webLink != null) return _openWebLink(context, webLink);
+
       // Close the mini player on routes where it shouldn't be visible
       try {
         final miniPlayer = Provider.of<MiniPlayerProvider>(context, listen: false);
@@ -91,15 +188,20 @@ class AppRouter {
         // Provider not yet available (e.g. splash before providers mount)
       }
 
-      // Consume pending push notification deep link when arriving at /home
+      // Consume pending push notification deep link when arriving at /home:
+      // Home stays, and the notification's screen opens on top of it.
       if (state.uri.path == '/home') {
         final pendingUrl = PushNotificationService().consumePendingNavigation();
         if (pendingUrl != null &&
             pendingUrl.isNotEmpty &&
             !pendingUrl.startsWith('http://') &&
-            !pendingUrl.startsWith('https://')) {
-          debugPrint('Push redirect: /home → $pendingUrl');
-          return pendingUrl;
+            !pendingUrl.startsWith('https://') &&
+            Uri.tryParse(pendingUrl)?.path != '/home') {
+          debugPrint('Push link: /home, then $pendingUrl on top');
+          _openOnHome(pendingUrl);
+        } else {
+          // A web link tapped while the app was starting or signed out.
+          _openHeldLink();
         }
       }
 
@@ -110,131 +212,75 @@ class AppRouter {
       GoRoute(
         path: '/',
         name: 'splash',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const SplashScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return FadeTransition(opacity: animation, child: child);
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const SplashScreen(),
+            transition: AppTransition.fade),
       ),
 
       // Onboarding
       GoRoute(
         path: '/onboarding',
         name: 'onboarding',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const OnboardingScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return FadeTransition(opacity: animation, child: child);
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const OnboardingScreen(),
+            transition: AppTransition.fade),
       ),
 
-      // Auth Flow
+      // Auth Flow. The sign-in roots are reached with go(), so nothing is
+      // under them and there is no swipe back; Android Back leaves the app
+      // there, as before.
       GoRoute(
         path: '/login',
         name: 'login',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const LoginScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(1, 0),
-                end: Offset.zero,
-              ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-              child: child,
-            );
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const LoginScreen(),
+            iosSwipeBack: false),
       ),
 
+      // Pushed over the phone number screen: Back and the swipe return to it.
       GoRoute(
         path: '/otp-verification',
         name: 'otp-verification',
-        pageBuilder: (context, state) {
-          return CustomTransitionPage(
-            key: state.pageKey,
-            child: const OTPVerificationScreen(),
-            transitionsBuilder: (context, animation, secondaryAnimation, child) {
-              return SlideTransition(
-                position: Tween<Offset>(
-                  begin: const Offset(1, 0),
-                  end: Offset.zero,
-                ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                child: child,
-              );
-            },
-          );
-        },
+        pageBuilder: (context, state) => _page(state, const OTPVerificationScreen()),
       ),
 
+      // Sign-up form, reached with go() after the OTP: its own PopScope
+      // sends Back to the phone number screen (asking first when something
+      // was typed), the same as its on-screen back.
       GoRoute(
         path: '/data-collection',
         name: 'data-collection',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const DataCollectionScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(1, 0),
-                end: Offset.zero,
-              ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-              child: child,
-            );
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const DataCollectionScreen(),
+            iosSwipeBack: false, aloneBack: AloneBack.goRoot),
       ),
 
+      // Onboarding step (reached with go(), nothing under it) or "change
+      // subject" from Settings (pushed: Back and the swipe return there).
       GoRoute(
         path: '/subject-selection',
         name: 'subject-selection',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const SubjectSelectionScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(1, 0),
-                end: Offset.zero,
-              ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-              child: child,
-            );
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const SubjectSelectionScreen()),
       ),
 
       GoRoute(
         path: '/onboarding-complete',
         name: 'onboarding-complete',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const onboarding.CongratulationsScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return FadeTransition(opacity: animation, child: child);
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const onboarding.CongratulationsScreen(),
+            transition: AppTransition.fade),
+      ),
+
+      // Reached with go(), nothing under it. Its PopScope sends Back to sign
+      // in; AloneBack makes sure Android's Back reaches that PopScope (it
+      // used to close the app instead).
+      GoRoute(
+        path: '/device-limit',
+        name: 'device-limit',
+        pageBuilder: (context, state) => _page(state, const DeviceLimitScreen(),
+            transition: AppTransition.fade, aloneBack: AloneBack.goRoot),
       ),
 
       GoRoute(
         path: '/multiple-logins',
         name: 'multiple-logins',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const MultipleLoginsScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(1, 0),
-                end: Offset.zero,
-              ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-              child: child,
-            );
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const MultipleLoginsScreen(),
+            iosSwipeBack: false),
       ),
 
       // Package Access Flow (outside shell - no nav bar)
@@ -244,69 +290,41 @@ class AppRouter {
         pageBuilder: (context, state) {
           final packageId = state.uri.queryParameters['packageId'];
           final packageType = state.uri.queryParameters['packageType'];
-          return CustomTransitionPage(
-            key: state.pageKey,
-            child: PackageAccessScreen(packageId: packageId, packageType: packageType),
-            transitionsBuilder: (context, animation, secondaryAnimation, child) {
-              return SlideTransition(
-                position: Tween<Offset>(
-                  begin: const Offset(0, 1),
-                  end: Offset.zero,
-                ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                child: child,
-              );
-            },
+          final tier = int.tryParse(state.uri.queryParameters['tier'] ?? '');
+          return _page(
+            state,
+            PackageAccessScreen(
+              packageId: packageId,
+              packageType: packageType,
+              initialTierIndex: tier,
+            ),
+            transition: AppTransition.slideUp,
+            aloneBack: AloneBack.goRoot,
           );
         },
       ),
 
+      // After a purchase (reached with go(), nothing under it): Back goes Home.
       GoRoute(
         path: '/success',
         name: 'success',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const SuccessScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return FadeTransition(opacity: animation, child: child);
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const SuccessScreen(),
+            transition: AppTransition.fade, aloneBack: AloneBack.goRoot),
       ),
 
       GoRoute(
         path: '/all-packages',
         name: 'all-packages',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const AllPackagesScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(1, 0),
-                end: Offset.zero,
-              ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-              child: child,
-            );
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const AllPackagesScreen(),
+            aloneBack: AloneBack.goRoot),
       ),
 
       // Notifications
       GoRoute(
         path: '/notifications',
         name: 'notifications',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const NotificationsScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(1, 0),
-                end: Offset.zero,
-              ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-              child: child,
-            );
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const NotificationsScreen(),
+            aloneBack: AloneBack.goRoot),
       ),
 
       // Notification Detail
@@ -315,19 +333,8 @@ class AppRouter {
         name: 'notification-detail',
         pageBuilder: (context, state) {
           final notification = state.extra as NotificationModel;
-          return CustomTransitionPage(
-            key: state.pageKey,
-            child: NotificationDetailScreen(notification: notification),
-            transitionsBuilder: (context, animation, secondaryAnimation, child) {
-              return SlideTransition(
-                position: Tween<Offset>(
-                  begin: const Offset(1, 0),
-                  end: Offset.zero,
-                ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                child: child,
-              );
-            },
-          );
+          return _page(state, NotificationDetailScreen(notification: notification),
+              aloneBack: AloneBack.goRoot);
         },
       ),
 
@@ -335,116 +342,51 @@ class AppRouter {
       GoRoute(
         path: '/help',
         name: 'help',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const HelpScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(1, 0),
-                end: Offset.zero,
-              ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-              child: child,
-            );
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const HelpScreen(),
+            aloneBack: AloneBack.goRoot),
       ),
 
       // About
       GoRoute(
         path: '/about',
         name: 'about',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const AboutScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(1, 0),
-                end: Offset.zero,
-              ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-              child: child,
-            );
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const AboutScreen(),
+            aloneBack: AloneBack.goRoot),
       ),
 
       // Terms and Conditions
       GoRoute(
         path: '/terms-and-conditions',
         name: 'terms-and-conditions',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const TermsAndConditionsScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(1, 0),
-                end: Offset.zero,
-              ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-              child: child,
-            );
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const TermsAndConditionsScreen(),
+            aloneBack: AloneBack.goRoot),
       ),
 
       // Privacy Policy
       GoRoute(
         path: '/privacy-policy',
         name: 'privacy-policy',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const PrivacyPolicyScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(1, 0),
-                end: Offset.zero,
-              ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-              child: child,
-            );
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const PrivacyPolicyScreen(),
+            aloneBack: AloneBack.goRoot),
       ),
 
       // Refund Policy
       GoRoute(
         path: '/refund-policy',
         name: 'refund-policy',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const RefundPolicyScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(1, 0),
-                end: Offset.zero,
-              ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-              child: child,
-            );
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const RefundPolicyScreen(),
+            aloneBack: AloneBack.goRoot),
       ),
 
       GoRoute(
         path: '/manage-plans',
         name: 'manage-plans',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const ManagePlansScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(1, 0),
-                end: Offset.zero,
-              ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-              child: child,
-            );
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const ManagePlansScreen(),
+            aloneBack: AloneBack.goRoot),
       ),
 
-      // Video Player (fullscreen - no nav bar)
+      // Video Player (fullscreen - no nav bar). Slides up, so no swipe back:
+      // its PopScope leaves full screen, study mode and the split view first.
       GoRoute(
         path: '/video/:id',
         name: 'video-player',
@@ -452,23 +394,16 @@ class AppRouter {
           final videoId = state.pathParameters['id']!;
           final resumeStr = state.uri.queryParameters['resume'];
           final resumeFrom = resumeStr != null ? int.tryParse(resumeStr) : null;
-          return CustomTransitionPage(
-            key: state.pageKey,
-            child: VideoPlayerScreen(videoId: videoId, resumeFromSeconds: resumeFrom),
-            transitionsBuilder: (context, animation, secondaryAnimation, child) {
-              return SlideTransition(
-                position: Tween<Offset>(
-                  begin: const Offset(0, 1),
-                  end: Offset.zero,
-                ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                child: child,
-              );
-            },
+          return _page(
+            state,
+            VideoPlayerScreen(videoId: videoId, resumeFromSeconds: resumeFrom),
+            transition: AppTransition.slideUp,
+            aloneBack: AloneBack.goRoot,
           );
         },
       ),
 
-      // Trailer Video Player (for package type trailers)
+      // Trailer Video Player (for package type trailers). Closed with its X.
       GoRoute(
         path: '/trailer-video',
         name: 'trailer-video',
@@ -476,68 +411,45 @@ class AppRouter {
           final extra = state.extra as Map<String, dynamic>;
           final videoUrl = extra['videoUrl'] as String;
           final videoTitle = extra['videoTitle'] as String;
-          return CustomTransitionPage(
-            key: state.pageKey,
-            child: TrailerVideoPlayerScreen(
+          return _page(
+            state,
+            TrailerVideoPlayerScreen(
               videoUrl: videoUrl,
               videoTitle: videoTitle,
             ),
-            transitionsBuilder: (context, animation, secondaryAnimation, child) {
-              return SlideTransition(
-                position: Tween<Offset>(
-                  begin: const Offset(0, 1),
-                  end: Offset.zero,
-                ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                child: child,
-              );
-            },
+            transition: AppTransition.slideUp,
+            aloneBack: AloneBack.goRoot,
           );
         },
       ),
 
-      // Book Confirm (outside shell - no nav bar)
+      // Book Confirm (outside shell - no nav bar). The checkout form before
+      // payment: no swipe back, so a stray edge swipe cannot drop it, and its
+      // PopScope holds Back while the order is being started.
       GoRoute(
         path: '/book-confirm',
         name: 'book-confirm',
-        pageBuilder: (context, state) => CustomTransitionPage(
-          key: state.pageKey,
-          child: const BookConfirmScreen(),
-          transitionsBuilder: (context, animation, secondaryAnimation, child) {
-            return SlideTransition(
-              position: Tween<Offset>(
-                begin: const Offset(1, 0),
-                end: Offset.zero,
-              ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-              child: child,
-            );
-          },
-        ),
+        pageBuilder: (context, state) => _page(state, const BookConfirmScreen(),
+            iosSwipeBack: false, aloneBack: AloneBack.goRoot),
       ),
 
-      // Book Request Confirmation (outside shell - no nav bar)
+      // Book Request Confirmation (outside shell - no nav bar). Reached with
+      // go() after paying, so nothing is under it: Back goes Home.
       GoRoute(
         path: '/book-request-confirmation/:requestId',
         name: 'book-request-confirmation',
         pageBuilder: (context, state) {
           final requestId = state.pathParameters['requestId']!;
-          return CustomTransitionPage(
-            key: state.pageKey,
-            child: BookRequestConfirmationScreen(requestId: requestId),
-            transitionsBuilder: (context, animation, secondaryAnimation, child) {
-              return SlideTransition(
-                position: Tween<Offset>(
-                  begin: const Offset(1, 0),
-                  end: Offset.zero,
-                ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                child: child,
-              );
-            },
-          );
+          return _page(state, BookRequestConfirmationScreen(requestId: requestId),
+              aloneBack: AloneBack.goRoot);
         },
       ),
 
-      // Shell Route - routes with persistent nav bar
+      // Shell Route - routes with persistent nav bar. Back with nothing to
+      // pop is ShellBackHandler's job (a tab goes Home), so these pages use
+      // AloneBack.none.
       ShellRoute(
+        navigatorKey: shellNavigatorKey,
         builder: (context, state, child) {
           final location = state.uri.toString();
           final path = state.uri.path;
@@ -548,10 +460,12 @@ class AppRouter {
               path.startsWith('/map-address-picker') ||
               path.startsWith('/pdf-viewer') ||
               path.startsWith('/epub-viewer') ||
+              path.startsWith('/ebook-sample') ||
               path.startsWith('/downloads')) {
             final bottomPad = MediaQuery.of(context).padding.bottom;
             return ShellBackHandler(
               isHome: false,
+              shellNavigatorKey: shellNavigatorKey,
               child: Stack(
                 children: [
                   child,
@@ -571,6 +485,7 @@ class AppRouter {
           return ShellBackHandler(
             // Not navIndex == 0: course pages and others also map to tab 0.
             isHome: path == '/home',
+            shellNavigatorKey: shellNavigatorKey,
             child: AppScaffold(
               currentIndex: navIndex,
               isSubscribed: isSubscribed,
@@ -585,13 +500,8 @@ class AppRouter {
             name: 'home',
             pageBuilder: (context, state) {
               final isSubscribed = state.uri.queryParameters['subscribed'] == 'true';
-              return CustomTransitionPage(
-                key: state.pageKey,
-                child: MainScreen(isSubscribed: isSubscribed),
-                transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                  return FadeTransition(opacity: animation, child: child);
-                },
-              );
+              return _page(state, MainScreen(isSubscribed: isSubscribed),
+                  transition: AppTransition.fade);
             },
           ),
 
@@ -601,19 +511,7 @@ class AppRouter {
             name: 'course-detail',
             pageBuilder: (context, state) {
               final seriesId = state.pathParameters['id']!;
-              return CustomTransitionPage(
-                key: state.pageKey,
-                child: CourseDetailScreen(seriesId: seriesId),
-                transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                  return SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(1, 0),
-                      end: Offset.zero,
-                    ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                    child: child,
-                  );
-                },
-              );
+              return _page(state, CourseDetailScreen(seriesId: seriesId));
             },
           ),
 
@@ -626,23 +524,14 @@ class AppRouter {
               final isSubscribed = state.uri.queryParameters['subscribed'] == 'true';
               final packageType = state.uri.queryParameters['packageType'] ?? 'Theory';
               final packageId = state.uri.queryParameters['packageId'];
-              return CustomTransitionPage(
-                key: state.pageKey,
-                child: EnrolledCourseDetailScreen(
+              return _page(
+                state,
+                EnrolledCourseDetailScreen(
                   seriesId: seriesId,
                   isSubscribed: isSubscribed,
                   packageType: packageType,
                   packageId: packageId,
                 ),
-                transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                  return SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(1, 0),
-                      end: Offset.zero,
-                    ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                    child: child,
-                  );
-                },
               );
             },
           ),
@@ -656,19 +545,8 @@ class AppRouter {
               final isSubscribed = state.uri.queryParameters['subscribed'] == 'true';
               final packageType = state.uri.queryParameters['packageType'] ?? 'Theory';
               final packageId = state.uri.queryParameters['packageId'];
-              return CustomTransitionPage(
-                key: state.pageKey,
-                child: LectureVideoScreen(courseId: courseId, isSubscribed: isSubscribed, packageType: packageType, packageId: packageId),
-                transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                  return SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(1, 0),
-                      end: Offset.zero,
-                    ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                    child: child,
-                  );
-                },
-              );
+              return _page(state,
+                  LectureVideoScreen(courseId: courseId, isSubscribed: isSubscribed, packageType: packageType, packageId: packageId));
             },
           ),
 
@@ -678,19 +556,7 @@ class AppRouter {
             name: 'notes',
             pageBuilder: (context, state) {
               final isSubscribed = state.uri.queryParameters['subscribed'] == 'true';
-              return CustomTransitionPage(
-                key: state.pageKey,
-                child: NotesListScreen(isSubscribed: isSubscribed),
-                transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                  return SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(1, 0),
-                      end: Offset.zero,
-                    ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                    child: child,
-                  );
-                },
-              );
+              return _page(state, NotesListScreen(isSubscribed: isSubscribed));
             },
           ),
 
@@ -702,23 +568,15 @@ class AppRouter {
               final seriesId = state.uri.queryParameters['seriesId'] ?? '';
               final isSubscribed = state.uri.queryParameters['subscribed'] == 'true';
               final packageId = state.uri.queryParameters['packageId'];
-              return CustomTransitionPage(
-                key: state.pageKey,
-                child: AvailableNotesScreen(seriesId: seriesId, isSubscribed: isSubscribed, packageId: packageId),
-                transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                  return SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(1, 0),
-                      end: Offset.zero,
-                    ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                    child: child,
-                  );
-                },
-              );
+              return _page(state,
+                  AvailableNotesScreen(seriesId: seriesId, isSubscribed: isSubscribed, packageId: packageId));
             },
           ),
 
-          // PDF Viewer
+          // PDF Viewer. No iOS swipe back in the readers: sideways swipes
+          // turn and pan pages and drag text selections, and the 20 pt edge
+          // strip would take the "previous page" flick for a back swipe.
+          // The on-screen back is always there.
           GoRoute(
             path: '/pdf-viewer',
             name: 'pdf-viewer',
@@ -729,24 +587,16 @@ class AppRouter {
               // 'ebook' makes Retry fetch a fresh signed link from the ebook
               // endpoint (the one in pdfUrl expires).
               final source = state.uri.queryParameters['source'];
-              return CustomTransitionPage(
-                key: state.pageKey,
-                child: PdfEnginePolicy.buildReader(
+              return _page(
+                state,
+                PdfEnginePolicy.buildReader(
                     documentId: documentId, pdfUrl: pdfUrl, title: title, source: source),
-                transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                  return SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(1, 0),
-                      end: Offset.zero,
-                    ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                    child: child,
-                  );
-                },
+                iosSwipeBack: false,
               );
             },
           ),
 
-          // EPUB Viewer
+          // EPUB Viewer (no iOS swipe back: see the PDF viewer)
           GoRoute(
             path: '/epub-viewer',
             name: 'epub-viewer',
@@ -755,19 +605,24 @@ class AppRouter {
               final epubUrl = state.uri.queryParameters['epubUrl'];
               final source = state.uri.queryParameters['source'];
               final title = state.uri.queryParameters['title'] ?? 'Reader';
-              return CustomTransitionPage(
-                key: state.pageKey,
-                child: EpubViewerScreen(documentId: documentId, epubUrl: epubUrl, source: source, title: title),
-                transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                  return SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(1, 0),
-                      end: Offset.zero,
-                    ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                    child: child,
-                  );
-                },
+              return _page(
+                state,
+                EpubViewerScreen(documentId: documentId, epubUrl: epubUrl, source: source, title: title),
+                iosSwipeBack: false,
               );
+            },
+          ),
+
+          // Free sample of an e-book (opens in the readers above, so no iOS
+          // swipe back either)
+          GoRoute(
+            path: '/ebook-sample',
+            name: 'ebook-sample',
+            pageBuilder: (context, state) {
+              final bookId = state.uri.queryParameters['bookId'] ?? '';
+              final title = state.uri.queryParameters['title'] ?? 'Sample';
+              return _page(state, EbookSampleScreen(bookId: bookId, title: title),
+                  iosSwipeBack: false);
             },
           ),
 
@@ -775,57 +630,21 @@ class AppRouter {
           GoRoute(
             path: '/your-notes',
             name: 'your-notes',
-            pageBuilder: (context, state) => CustomTransitionPage(
-              key: state.pageKey,
-              child: const YourNotesScreen(),
-              transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                return SlideTransition(
-                  position: Tween<Offset>(
-                    begin: const Offset(1, 0),
-                    end: Offset.zero,
-                  ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                  child: child,
-                );
-              },
-            ),
+            pageBuilder: (context, state) => _page(state, const YourNotesScreen()),
           ),
 
           // Profile (no nav bar - handled in shell builder)
           GoRoute(
             path: '/profile',
             name: 'profile',
-            pageBuilder: (context, state) => CustomTransitionPage(
-              key: state.pageKey,
-              child: const ProfileScreen(),
-              transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                return SlideTransition(
-                  position: Tween<Offset>(
-                    begin: const Offset(1, 0),
-                    end: Offset.zero,
-                  ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                  child: child,
-                );
-              },
-            ),
+            pageBuilder: (context, state) => _page(state, const ProfileScreen()),
           ),
 
           // Downloads (no nav bar)
           GoRoute(
             path: '/downloads',
             name: 'downloads',
-            pageBuilder: (context, state) => CustomTransitionPage(
-              key: state.pageKey,
-              child: const DownloadsScreen(),
-              transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                return SlideTransition(
-                  position: Tween<Offset>(
-                    begin: const Offset(1, 0),
-                    end: Offset.zero,
-                  ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                  child: child,
-                );
-              },
-            ),
+            pageBuilder: (context, state) => _page(state, const DownloadsScreen()),
           ),
 
           // Edit Profile
@@ -834,58 +653,23 @@ class AppRouter {
             name: 'edit-profile',
             pageBuilder: (context, state) {
               final user = state.extra as dynamic;
-              return CustomTransitionPage(
-                key: state.pageKey,
-                child: EditProfileScreen(user: user),
-                transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                  return SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(1, 0),
-                      end: Offset.zero,
-                    ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                    child: child,
-                  );
-                },
-              );
+              return _page(state, EditProfileScreen(user: user));
             },
           ),
 
-          // Map Address Picker
+          // Map Address Picker (slides up: closed from its own back button)
           GoRoute(
             path: '/map-address-picker',
             name: 'map-address-picker',
-            pageBuilder: (context, state) => CustomTransitionPage(
-              key: state.pageKey,
-              child: const MapAddressPickerScreen(),
-              transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                return SlideTransition(
-                  position: Tween<Offset>(
-                    begin: const Offset(0, 1),
-                    end: Offset.zero,
-                  ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                  child: child,
-                );
-              },
-            ),
+            pageBuilder: (context, state) => _page(state, const MapAddressPickerScreen(),
+                transition: AppTransition.slideUp),
           ),
 
           // Settings
           GoRoute(
             path: '/settings',
             name: 'settings',
-            pageBuilder: (context, state) => CustomTransitionPage(
-              key: state.pageKey,
-              child: const SettingsScreen(),
-              transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                return SlideTransition(
-                  position: Tween<Offset>(
-                    begin: const Offset(1, 0),
-                    end: Offset.zero,
-                  ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                  child: child,
-                );
-              },
-            ),
+            pageBuilder: (context, state) => _page(state, const SettingsScreen()),
           ),
 
           // Session Details
@@ -894,19 +678,7 @@ class AppRouter {
             name: 'session-details',
             pageBuilder: (context, state) {
               final sessionId = state.pathParameters['id']!;
-              return CustomTransitionPage(
-                key: state.pageKey,
-                child: SessionDetailsScreen(sessionId: sessionId),
-                transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                  return SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(1, 0),
-                      end: Offset.zero,
-                    ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                    child: child,
-                  );
-                },
-              );
+              return _page(state, SessionDetailsScreen(sessionId: sessionId));
             },
           ),
 
@@ -914,19 +686,7 @@ class AppRouter {
           GoRoute(
             path: '/workshops',
             name: 'workshops',
-            pageBuilder: (context, state) => CustomTransitionPage(
-              key: state.pageKey,
-              child: const WorkshopsListScreen(),
-              transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                return SlideTransition(
-                  position: Tween<Offset>(
-                    begin: const Offset(1, 0),
-                    end: Offset.zero,
-                  ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                  child: child,
-                );
-              },
-            ),
+            pageBuilder: (context, state) => _page(state, const WorkshopsListScreen()),
           ),
 
           // Workshop Details
@@ -935,19 +695,7 @@ class AppRouter {
             name: 'workshop-details',
             pageBuilder: (context, state) {
               final workshopId = state.pathParameters['id']!;
-              return CustomTransitionPage(
-                key: state.pageKey,
-                child: WorkshopDetailsScreen(workshopId: workshopId),
-                transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                  return SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(1, 0),
-                      end: Offset.zero,
-                    ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                    child: child,
-                  );
-                },
-              );
+              return _page(state, WorkshopDetailsScreen(workshopId: workshopId));
             },
           ),
 
@@ -958,21 +706,12 @@ class AppRouter {
             pageBuilder: (context, state) {
               final seriesId = state.pathParameters['id']!;
               final seriesName = state.uri.queryParameters['seriesName'];
-              return CustomTransitionPage(
-                key: state.pageKey,
-                child: SeriesSessionsScreen(
+              return _page(
+                state,
+                SeriesSessionsScreen(
                   seriesId: seriesId,
                   seriesName: seriesName,
                 ),
-                transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                  return SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(1, 0),
-                      end: Offset.zero,
-                    ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                    child: child,
-                  );
-                },
               );
             },
           ),
@@ -981,19 +720,7 @@ class AppRouter {
           GoRoute(
             path: '/browse-physical-books',
             name: 'browse-physical-books',
-            pageBuilder: (context, state) => CustomTransitionPage(
-              key: state.pageKey,
-              child: const BrowsePhysicalBooksScreen(),
-              transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                return SlideTransition(
-                  position: Tween<Offset>(
-                    begin: const Offset(1, 0),
-                    end: Offset.zero,
-                  ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                  child: child,
-                );
-              },
-            ),
+            pageBuilder: (context, state) => _page(state, const BrowsePhysicalBooksScreen()),
           ),
 
           // eBook Store
@@ -1002,19 +729,7 @@ class AppRouter {
             name: 'ebook-store',
             pageBuilder: (context, state) {
               final bookId = state.uri.queryParameters['bookId'];
-              return CustomTransitionPage(
-                key: state.pageKey,
-                child: EbookListScreen(initialBookId: bookId),
-                transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                  return SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(1, 0),
-                      end: Offset.zero,
-                    ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                    child: child,
-                  );
-                },
-              );
+              return _page(state, EbookListScreen(initialBookId: bookId));
             },
           ),
 
@@ -1022,126 +737,61 @@ class AppRouter {
           GoRoute(
             path: '/book-cart',
             name: 'book-cart',
-            pageBuilder: (context, state) => CustomTransitionPage(
-              key: state.pageKey,
-              child: const BookCartScreen(),
-              transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                return SlideTransition(
-                  position: Tween<Offset>(
-                    begin: const Offset(1, 0),
-                    end: Offset.zero,
-                  ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                  child: child,
-                );
-              },
-            ),
+            pageBuilder: (context, state) => _page(state, const BookCartScreen()),
           ),
 
           // Book Requests List
           GoRoute(
             path: '/book-requests',
             name: 'book-requests',
-            pageBuilder: (context, state) => CustomTransitionPage(
-              key: state.pageKey,
-              child: const BookRequestsScreen(),
-              transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                return SlideTransition(
-                  position: Tween<Offset>(
-                    begin: const Offset(1, 0),
-                    end: Offset.zero,
-                  ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                  child: child,
-                );
-              },
-            ),
+            pageBuilder: (context, state) => _page(state, const BookRequestsScreen()),
           ),
 
           // My Records
           GoRoute(
             path: '/my-records',
             name: 'my-records',
-            pageBuilder: (context, state) => CustomTransitionPage(
-              key: state.pageKey,
-              child: const MyRecordsScreen(),
-              transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                return SlideTransition(
-                  position: Tween<Offset>(
-                    begin: const Offset(1, 0),
-                    end: Offset.zero,
-                  ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                  child: child,
-                );
-              },
-            ),
+            pageBuilder: (context, state) => _page(state, const MyRecordsScreen()),
           ),
 
           // Careers
           GoRoute(
             path: '/careers',
             name: 'careers',
-            pageBuilder: (context, state) => CustomTransitionPage(
-              key: state.pageKey,
-              child: const CareersScreen(),
-              transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                return SlideTransition(
-                  position: Tween<Offset>(
-                    begin: const Offset(1, 0),
-                    end: Offset.zero,
-                  ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                  child: child,
-                );
-              },
-            ),
+            pageBuilder: (context, state) => _page(state, const CareersScreen()),
           ),
 
-          // Practical Series
+          // Practical Series (its PopScope steps back inside the screen, which
+          // also keeps the iOS swipe off there)
           GoRoute(
             path: '/practical-series',
             name: 'practical-series',
             pageBuilder: (context, state) {
               final isSubscribed = state.uri.queryParameters['subscribed'] == 'true';
               final packageId = state.uri.queryParameters['packageId'];
-              return CustomTransitionPage(
-                key: state.pageKey,
-                child: PracticalSeriesScreen(
+              return _page(
+                state,
+                PracticalSeriesScreen(
                   isSubscribed: isSubscribed,
                   packageId: packageId,
                 ),
-                transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                  return SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(1, 0),
-                      end: Offset.zero,
-                    ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                    child: child,
-                  );
-                },
               );
             },
           ),
 
-          // Revision Series (Theory Packages)
+          // Revision Series (Theory Packages), same as Practical Series
           GoRoute(
             path: '/revision-series',
             name: 'revision-series',
             pageBuilder: (context, state) {
               final isSubscribed = state.uri.queryParameters['subscribed'] == 'true';
               final packageId = state.uri.queryParameters['packageId'];
-              return CustomTransitionPage(
-                key: state.pageKey,
-                child: RevisionSeriesScreen(
+              return _page(
+                state,
+                RevisionSeriesScreen(
                   isSubscribed: isSubscribed,
                   packageId: packageId,
                 ),
-                transitionsBuilder: (context, animation, secondaryAnimation, child) {
-                  return SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(1, 0),
-                      end: Offset.zero,
-                    ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-                    child: child,
-                  );
-                },
               );
             },
           ),

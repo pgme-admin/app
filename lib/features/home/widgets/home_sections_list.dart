@@ -6,6 +6,7 @@ import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/utils/color_utils.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/features/home/widgets/home_section_card.dart';
+import 'package:pgme/features/home/widgets/home_ui.dart';
 
 class HomeSectionsList extends StatelessWidget {
   final List<HomeSectionModel> sections;
@@ -37,7 +38,7 @@ class HomeSectionsList extends StatelessWidget {
 
         return Container(
           color: sectionBg,
-          padding: EdgeInsets.only(bottom: isTablet ? 36 : 24),
+          padding: EdgeInsets.only(bottom: HomeTokens.sectionGap(context)),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -48,38 +49,33 @@ class HomeSectionsList extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        section.title!,
-                        style: TextStyle(
-                          fontFamily: 'Poppins',
-                          fontWeight: FontWeight.w600,
-                          fontSize: isTablet ? 28.0 : 20.0,
-                          color: sectionTextColor,
+                      // The shared home section title style.
+                      Semantics(
+                        header: true,
+                        child: Text(
+                          section.title!,
+                          style: HomeTokens.sectionTitle(context, sectionTextColor),
                         ),
                       ),
                       if (section.subtitle != null &&
                           section.subtitle!.isNotEmpty) ...[
-                        SizedBox(height: isTablet ? 6 : 4),
+                        const SizedBox(height: 4),
                         Text(
                           section.subtitle!,
-                          style: TextStyle(
-                            fontFamily: 'Poppins',
-                            fontWeight: FontWeight.w400,
-                            fontSize: isTablet ? 16.0 : 13.0,
-                            color: sectionTextColor.withValues(alpha: 0.7),
-                          ),
+                          style: HomeTokens.caption(context, sectionTextColor.withValues(alpha: 0.7),
+                              weight: FontWeight.w400),
                         ),
                       ],
                     ],
                   ),
                 ),
 
-              if (hasHeader) SizedBox(height: isTablet ? 18 : 12),
+              if (hasHeader) SizedBox(height: HomeTokens.headerGap(context)),
 
-              // Items stacked vertically
+              // Items stacked vertically: slim rows 8 apart, cards 16.
               ...section.items.map((item) => Padding(
                     padding: EdgeInsets.symmetric(horizontal: hPadding)
-                        .copyWith(bottom: isTablet ? 14 : 10),
+                        .copyWith(bottom: isSparseHomeItem(item) ? 8 : (isTablet ? 24 : 16)),
                     child: HomeSectionCard(item: item),
                   )),
             ],

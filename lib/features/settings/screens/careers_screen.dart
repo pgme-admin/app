@@ -10,6 +10,7 @@ import 'package:pgme/core/services/onboarding_service.dart';
 import 'package:pgme/core/services/user_service.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
+import 'package:pgme/core/widgets/tappable.dart';
 
 class CareersScreen extends StatefulWidget {
   const CareersScreen({super.key});
@@ -146,6 +147,16 @@ class _CareersScreenState extends State<CareersScreen> {
     }
   }
 
+  /// Something the student chose or wrote that is not sent yet. Name, email
+  /// and phone come filled in from the profile, so they do not count.
+  bool _hasUnsavedApplication() =>
+      !_isSubmitted &&
+      (_selectedRole != null ||
+          _selectedSubject != null ||
+          _portfolioController.text.trim().isNotEmpty ||
+          _representativeWorkController.text.trim().isNotEmpty ||
+          _messageController.text.trim().isNotEmpty);
+
   @override
   Widget build(BuildContext context) {
     final topPadding = MediaQuery.of(context).padding.top;
@@ -168,7 +179,16 @@ class _CareersScreenState extends State<CareersScreen> {
 
     final hPadding = isTablet ? ResponsiveHelper.horizontalPadding(context) : 16.0;
 
-    return Scaffold(
+    // Back asks before dropping a started application (typing alone arms
+    // it, through the text controllers).
+    return UnsavedChangesGuard(
+      hasChanges: _hasUnsavedApplication,
+      listenable: Listenable.merge([
+        _portfolioController,
+        _representativeWorkController,
+        _messageController,
+      ]),
+      child: Scaffold(
       backgroundColor: backgroundColor,
       body: Column(
         children: [
@@ -179,10 +199,7 @@ class _CareersScreenState extends State<CareersScreen> {
                 top: topPadding + (isTablet ? 20 : 16), bottom: isTablet ? 20 : 16, left: hPadding, right: hPadding),
             child: Row(
               children: [
-                GestureDetector(
-                  onTap: () => context.pop(),
-                  child: Icon(Icons.arrow_back, size: isTablet ? 30 : 24, color: textColor),
-                ),
+                AppBackButton(color: textColor),
                 const Spacer(),
                 Text(
                   'Join PGME',
@@ -194,7 +211,7 @@ class _CareersScreenState extends State<CareersScreen> {
                   ),
                 ),
                 const Spacer(),
-                SizedBox(width: isTablet ? 30 : 24),
+                const SizedBox(width: AppBackButton.defaultBoxSize), // mirrors the back button
               ],
             ),
           ),
@@ -298,6 +315,7 @@ class _CareersScreenState extends State<CareersScreen> {
           ),
         ],
       ),
+    ),
     );
   }
 
@@ -472,6 +490,9 @@ class _CareersScreenState extends State<CareersScreen> {
             ),
             SizedBox(height: isTablet ? 8 : 6),
             DropdownButtonFormField<String>(
+              // Full width, and long names end in an ellipsis instead of
+              // pushing the arrow off the field.
+              isExpanded: true,
               initialValue: _selectedRole,
               style: TextStyle(fontSize: isTablet ? 16 : 14, color: textColor),
               decoration: _fieldDecoration(
@@ -486,7 +507,7 @@ class _CareersScreenState extends State<CareersScreen> {
               items: _roles.map((role) {
                 return DropdownMenuItem<String>(
                   value: role,
-                  child: Text(role),
+                  child: Text(role, maxLines: 1, overflow: TextOverflow.ellipsis),
                 );
               }).toList(),
               onChanged: (value) {
@@ -529,7 +550,7 @@ class _CareersScreenState extends State<CareersScreen> {
               items: _subjects.map((subject) {
                 return DropdownMenuItem<String>(
                   value: subject.name,
-                  child: Text(subject.name, overflow: TextOverflow.ellipsis),
+                  child: Text(subject.name, maxLines: 1, overflow: TextOverflow.ellipsis),
                 );
               }).toList(),
               onChanged: (value) {
@@ -741,6 +762,7 @@ class _CareersScreenState extends State<CareersScreen> {
         ),
         SizedBox(height: isTablet ? 8 : 6),
         TextFormField(
+          onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(), // close the keyboard on a tap outside (iOS number pads have no return key)
           controller: controller,
           keyboardType: keyboardType,
           maxLines: maxLines,

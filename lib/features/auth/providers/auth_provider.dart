@@ -3,7 +3,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:sendotp_flutter_sdk/sendotp_flutter_sdk.dart';
 import 'package:pgme/core/constants/api_constants.dart';
+import 'package:pgme/core/models/auth_response_model.dart';
+import 'package:pgme/core/models/device_limit.dart';
 import 'package:pgme/core/models/user_model.dart';
+import 'package:pgme/core/services/api_service.dart';
 import 'package:pgme/core/services/auth_service.dart';
 import 'package:pgme/core/services/user_service.dart';
 import 'package:pgme/core/services/storage_service.dart';
@@ -23,6 +26,8 @@ class AuthProvider with ChangeNotifier {
   List<Map<String, dynamic>> _activeSessions = [];
   bool _hasMultipleSessions = false;
   String? _currentSessionId;
+  DeviceLimitException? _pendingDeviceLimit;
+  List<String> _signedOutDevices = const [];
 
   UserModel? get user => _user;
   bool get isAuthenticated => _isAuthenticated;
@@ -32,6 +37,13 @@ class AuthProvider with ChangeNotifier {
   List<Map<String, dynamic>> get activeSessions => _activeSessions;
   bool get hasMultipleSessions => _hasMultipleSessions;
   String? get currentSessionId => _currentSessionId;
+
+  /// A sign-in refused at the device limit, waiting for the student to pick
+  /// a device to sign out (see DeviceLimitScreen).
+  DeviceLimitException? get pendingDeviceLimit => _pendingDeviceLimit;
+
+  /// Devices the server signed out to make room for the last sign-in.
+  List<String> get signedOutDevices => _signedOutDevices;
 
   AuthProvider() {
     _initializeMSG91();
@@ -103,8 +115,19 @@ class AuthProvider with ChangeNotifier {
           _hasMultipleSessions = false;
         }
       }
+    } on ServerUnreachableException catch (e) {
+      // Offline, timed out or the server failed. That says nothing about the
+      // session, so keep the tokens and let the user in (downloads work
+      // offline); screens load their data once the connection is back. This
+      // used to wipe the tokens and sign the user out on every offline start.
+      debugPrint('Auth check could not reach the server: $e');
+      _isAuthenticated = true;
+      _onboardingCompleted = await _storageService.getOnboardingStatus();
+      _currentSessionId = await _storageService.getSessionId();
+      _hasMultipleSessions = false;
+      SessionManager().reportConnectivityProblem();
     } catch (e) {
-      // If profile fetch fails, clear tokens
+      // The server answered and refused (or the session ended): sign out.
       debugPrint('Auth check failed: $e');
       await _storageService.clearAll();
       _isAuthenticated = false;
@@ -186,47 +209,106 @@ class AuthProvider with ChangeNotifier {
       final authResponse = await _authService.verifyMSG91Token(
         msg91AccessToken,
       );
-
-      // Step 4: Update provider state
-      _user = authResponse.user;
-      _isAuthenticated = true;
-      _onboardingCompleted = authResponse.user.onboardingCompleted;
-      _currentSessionId = authResponse.sessionId;
-
-      // Logout (PushNotificationService.cleanup) switched the push listeners
-      // off and only the splash switches them on, so after logging out and
-      // back in without restarting, in-app banners and notification taps did
-      // nothing. No-op when they are already on. Bounded like the splash:
-      // FCM calls can hang on devices with unhealthy Play Services.
-      unawaited(PushNotificationService()
-          .initialize()
-          .timeout(const Duration(seconds: 8), onTimeout: () {})
-          .catchError((Object e) => debugPrint('Push init after login failed: $e')));
-
-      // Step 5: Register FCM token after successful authentication (await to ensure delivery)
-      await PushNotificationService().registerToken();
-
-      // Step 6: Check for other active sessions (using backend flag)
-      _hasMultipleSessions = authResponse.hasOtherActiveSessions;
-
-      // If there are multiple sessions, fetch the list of sessions
-      if (_hasMultipleSessions) {
-        try {
-          _activeSessions = await _authService.getActiveSessions();
-          debugPrint('Multiple sessions detected: ${_activeSessions.length} total sessions');
-        } catch (e) {
-          debugPrint('Failed to fetch active sessions: $e');
-          _activeSessions = [];
-        }
-      }
-
-      notifyListeners();
+      await _completeSignIn(authResponse);
 
       return true;
+    } on DeviceLimitException catch (e) {
+      // At the device limit. The OTP is already used; the screen offers to
+      // sign out one of the listed devices with the refusal's ticket.
+      debugPrint('Sign-in refused at the device limit (${e.devices.length} devices)');
+      _pendingDeviceLimit = e;
+      notifyListeners();
+      rethrow;
     } catch (e) {
       debugPrint('Verify OTP error: $e');
       throw Exception(e.toString().replaceAll('Exception: ', ''));
     }
+  }
+
+  /// Finish a sign-in refused at the device limit by signing out
+  /// [signOutSessionIds]. Rethrows [DeviceLimitException] (still no room; the
+  /// list is updated) and [DeviceLimitTicketExpiredException] (sign in again).
+  Future<void> resolveDeviceLimit(List<String> signOutSessionIds) async {
+    final pending = _pendingDeviceLimit;
+    if (pending == null || pending.isExpired) {
+      _pendingDeviceLimit = null;
+      notifyListeners();
+      throw DeviceLimitTicketExpiredException();
+    }
+    try {
+      final authResponse = await _authService.resolveDeviceLimit(pending.resolveToken, signOutSessionIds);
+      _pendingDeviceLimit = null;
+      await _completeSignIn(authResponse);
+    } on DeviceLimitException catch (e) {
+      _pendingDeviceLimit = e;
+      notifyListeners();
+      rethrow;
+    } on DeviceLimitTicketExpiredException {
+      _pendingDeviceLimit = null;
+      notifyListeners();
+      rethrow;
+    }
+  }
+
+  @visibleForTesting
+  void debugSetPendingDeviceLimit(DeviceLimitException? limit) {
+    _pendingDeviceLimit = limit;
+    notifyListeners();
+  }
+
+  /// Leave a refused sign-in without signing anything out.
+  void cancelDeviceLimit() {
+    _pendingDeviceLimit = null;
+    notifyListeners();
+  }
+
+  /// Forget the "signed out to make room" note once it was shown.
+  void clearSignedOutDevices() {
+    _signedOutDevices = const [];
+  }
+
+  /// Shared end of every successful sign-in (OTP, or a refused sign-in
+  /// continued from the device-limit screen).
+  Future<void> _completeSignIn(AuthResponseModel authResponse) async {
+    // A fresh session: forget any "session ended" state from the last one.
+    SessionManager().startNewSession();
+
+    // Step 4: Update provider state
+    _user = authResponse.user;
+    _isAuthenticated = true;
+    _onboardingCompleted = authResponse.user.onboardingCompleted;
+    _currentSessionId = authResponse.sessionId;
+    _signedOutDevices = _authService.lastSignedOutDevices;
+
+    // Logout (PushNotificationService.cleanup) switched the push listeners
+    // off and only the splash switches them on, so after logging out and
+    // back in without restarting, in-app banners and notification taps did
+    // nothing. No-op when they are already on. Bounded like the splash:
+    // FCM calls can hang on devices with unhealthy Play Services.
+    unawaited(PushNotificationService()
+        .initialize()
+        .timeout(const Duration(seconds: 8), onTimeout: () {})
+        .catchError((Object e) => debugPrint('Push init after login failed: $e')));
+
+    // Step 5: Register FCM token after successful authentication (await to ensure delivery)
+    await PushNotificationService().registerToken();
+
+    // Step 6: Check for other active sessions (using backend flag). A backend
+    // with the device limit switched on enforces it itself and sends false.
+    _hasMultipleSessions = authResponse.hasOtherActiveSessions;
+
+    // If there are multiple sessions, fetch the list of sessions
+    if (_hasMultipleSessions) {
+      try {
+        _activeSessions = await _authService.getActiveSessions();
+        debugPrint('Multiple sessions detected: ${_activeSessions.length} total sessions');
+      } catch (e) {
+        debugPrint('Failed to fetch active sessions: $e');
+        _activeSessions = [];
+      }
+    }
+
+    notifyListeners();
   }
 
   /// Update user profile
@@ -288,6 +370,9 @@ class AuthProvider with ChangeNotifier {
 
   /// Logout user
   Future<void> logout() async {
+    // Deliberate sign-out: requests still in flight will come back 401 once
+    // the server drops this session; that must not show "session ended".
+    SessionManager().beginSignOut();
     try {
       await _authService.logout();
     } catch (e) {
@@ -302,6 +387,8 @@ class AuthProvider with ChangeNotifier {
       _activeSessions = [];
       _hasMultipleSessions = false;
       _currentSessionId = null;
+      _pendingDeviceLimit = null;
+      _signedOutDevices = const [];
       notifyListeners();
     }
   }
@@ -406,12 +493,14 @@ class AuthProvider with ChangeNotifier {
     }
   }
 
-  /// Check if session was invalidated (logged out from another device)
+  /// Check if the session was ended by the server (see [SessionEndReason]).
   bool get isSessionInvalidated => SessionManager().isSessionInvalidated;
 
   /// Handle logout after session invalidation modal is dismissed
   Future<void> handleSessionInvalidationLogout() async {
     try {
+      // Late 401s after this point are echoes of the ended session.
+      SessionManager().beginSignOut();
       // Clear the session invalidation flag
       SessionManager().clearSessionInvalidation();
 
@@ -425,6 +514,8 @@ class AuthProvider with ChangeNotifier {
       _activeSessions = [];
       _hasMultipleSessions = false;
       _currentSessionId = null;
+      _pendingDeviceLimit = null;
+      _signedOutDevices = const [];
       notifyListeners();
     } catch (e) {
       debugPrint('Session invalidation logout error: $e');

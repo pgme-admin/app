@@ -54,6 +54,7 @@ class EpubViewer extends StatefulWidget {
     this.suppressNativeContextMenu = false,
     this.clearSelectionOnPageChange = true,
     this.selectAnnotationRange = false,
+    this.pageHandlesSwipes = true,
   });
 
   //Epub controller to manage epub
@@ -197,6 +198,16 @@ class EpubViewer extends StatefulWidget {
   /// * [x] - Normalized X coordinate (0.0 = left edge, 1.0 = right edge)
   /// * [y] - Normalized Y coordinate (0.0 = top edge, 1.0 = bottom edge)
   final void Function(double x, double y)? onTouchUp;
+
+  /// PGME patch: whether the book page turns pages on its own swipe gestures
+  /// (Android only: the page's custom swipe detector, or epub.js snap paging
+  /// when [EpubDisplaySettings.useSnapAnimationAndroid] is set).
+  ///
+  /// Set it to false when the app detects swipes itself, so one gesture can
+  /// never turn two pages (the app's turn plus the page's own). With false,
+  /// [EpubDisplaySettings.snap] still keeps the web view from scrolling up
+  /// and down in paginated mode on Android, and next()/prev() still work.
+  final bool pageHandlesSwipes;
 
   @override
   State<EpubViewer> createState() => _EpubViewerState();
@@ -576,7 +587,9 @@ class _EpubViewerState extends State<EpubViewer> {
     String manager = displaySettings.manager.name;
     String flow = displaySettings.flow.name;
     String spread = displaySettings.spread.name;
-    bool snap = displaySettings.snap;
+    // PGME patch: with pageHandlesSwipes off the page never turns on a swipe
+    // (no custom swipe detector, no epub.js snap paging); see the field.
+    bool snap = displaySettings.snap && widget.pageHandlesSwipes;
     bool allowScripted = displaySettings.allowScriptedContent;
     String cfi = widget.initialCfi ?? "";
     String? initialXPath = widget.initialXPath;
@@ -585,8 +598,9 @@ class _EpubViewerState extends State<EpubViewer> {
         EpubDefaultDirection.ltr.name;
     int fontSize = displaySettings.fontSize;
 
-    bool useCustomSwipe =
-        Platform.isAndroid && !displaySettings.useSnapAnimationAndroid;
+    bool useCustomSwipe = Platform.isAndroid &&
+        !displaySettings.useSnapAnimationAndroid &&
+        widget.pageHandlesSwipes;
 
     String? foregroundColor = widget.displaySettings?.theme?.foregroundColor
         ?.toHex();

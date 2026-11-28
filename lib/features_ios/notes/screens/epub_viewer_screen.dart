@@ -25,6 +25,7 @@ import 'package:pgme/core/utils/epub_annotation.dart';
 import 'package:pgme/core/utils/epub_reader_bridge.dart';
 import 'package:pgme/core/utils/epub_search.dart';
 import 'package:pgme/core/utils/epub_reader_theme.dart';
+import 'package:pgme/core/utils/reader_load_error.dart';
 import 'package:pgme/core/widgets/epub_line_guide.dart';
 import 'package:pgme/core/widgets/epub_appearance_sheet.dart';
 import 'package:pgme/core/widgets/epub_navigation_sheet.dart';
@@ -32,6 +33,7 @@ import 'package:pgme/core/widgets/epub_annotation_menu.dart';
 import 'package:pgme/core/widgets/epub_image_focus.dart';
 import 'package:pgme/core/widgets/epub_markup_focus.dart';
 import 'package:pgme/core/widgets/epub_page_curl.dart';
+import 'package:pgme/core/widgets/epub_search_bar.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:pgme/core_ios/services/highlight_service.dart';
 import 'package:pgme/core_ios/theme/app_theme.dart';
@@ -44,12 +46,31 @@ class EpubViewerScreen extends StatefulWidget {
   final String? source;
   final String title;
 
+  /// True when the reader is the pane beside a video ("Read Notes
+  /// Alongside") instead of a screen of its own. The book, highlights,
+  /// underlines, notes, bookmarks, search, text size and theme work and are
+  /// saved as in the full-screen reader (same document id and [source]).
+  /// What differs: a compact toolbar whose leading button closes the pane
+  /// ([onClose]); the controls never hide (the close button lives there);
+  /// the video screen owns orientation, so the portrait lock and two-page
+  /// spreads only apply full screen.
+  final bool embedded;
+
+  /// Called by the toolbar's close button when [embedded] is true.
+  final VoidCallback? onClose;
+
+  /// Called once, when the first page is on screen.
+  final VoidCallback? onReady;
+
   const EpubViewerScreen({
     super.key,
     this.documentId,
     this.epubUrl,
     this.source,
     this.title = 'Reader',
+    this.embedded = false,
+    this.onClose,
+    this.onReady,
   });
 
   @override
@@ -204,6 +225,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       : AppColors.primaryBlue;
 
   bool _dataLoaded = false;
+  bool _readyReported = false;
 
   @override
   void initState() {
@@ -234,7 +256,8 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
     _marksTimer?.cancel();
     _guide.dispose();
     _downloadCancelToken?.cancel();
-    if (_portraitLock) {
+    // Beside a video the video screen owns the orientation.
+    if (_portraitLock && !widget.embedded) {
       unawaited(
           SystemChrome.setPreferredOrientations(_defaultReaderOrientations()));
     }
@@ -273,7 +296,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
           .clamp(0.0, 0.7)
           .toDouble();
     });
-    if (_portraitLock) {
+    if (_portraitLock && !widget.embedded) {
       unawaited(SystemChrome.setPreferredOrientations(const [
         DeviceOrientation.portraitUp,
         DeviceOrientation.portraitDown
@@ -290,8 +313,10 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
 
   /// Two facing pages, as in Apple Books on iPad: only on a tablet held in
   /// landscape (two columns in portrait are too narrow to read), and only
-  /// when the reader has the option on.
+  /// when the reader has the option on. Never in the pane beside a video:
+  /// dragging the divider would switch between one and two pages.
   bool _wantsSpread(Size? size) =>
+      !widget.embedded &&
       _twoPageLayout &&
       size != null &&
       ResponsiveHelper.isTablet(context) &&
@@ -513,6 +538,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
             .then((prefs) => prefs.setDouble('epub_page_brightness', value));
       },
       onPortraitLockChanged: _setPortraitLock,
+      layoutAppliesFullScreenOnly: widget.embedded,
       guideLines: _guideLines,
       onGuideLinesChanged: (value) {
         setState(() => _guideLines = value);
@@ -666,9 +692,12 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   void _setPortraitLock(bool value) {
     if (_portraitLock == value) return;
     setState(() => _portraitLock = value);
-    unawaited(SystemChrome.setPreferredOrientations(value
-        ? const [DeviceOrientation.portraitUp, DeviceOrientation.portraitDown]
-        : _defaultReaderOrientations()));
+    // Beside a video it is saved for the full-screen reader only.
+    if (!widget.embedded) {
+      unawaited(SystemChrome.setPreferredOrientations(value
+          ? const [DeviceOrientation.portraitUp, DeviceOrientation.portraitDown]
+          : _defaultReaderOrientations()));
+    }
     SharedPreferences.getInstance()
         .then((prefs) => prefs.setBool('epub_portrait_lock', value));
   }
@@ -723,6 +752,10 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       _hasSelection = false;
       _menu = null;
     });
+    if (!_readyReported) {
+      _readyReported = true;
+      widget.onReady?.call();
+    }
     _applyBookLayoutFixes();
     unawaited(applyEpubLinkContrast(_epubController, _isDarkMode).catchError(
         (Object e) => debugPrint('[EPUB] link contrast unavailable: $e')));
@@ -739,7 +772,12 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
           unawaited(_turnPage(forward: forward));
         }
       }, onPagesReady: (key, size, measured, counts) {
-        if (key != null && ((size > 0 && measured) || counts != null)) {
+        // Kept per layout (text size and view size). The pane beside a video
+        // gets a new size with every drag of the divider, so its counts are
+        // not kept (they would pile up on the device).
+        if (!widget.embedded &&
+            key != null &&
+            ((size > 0 && measured) || counts != null)) {
           unawaited(SharedPreferences.getInstance().then((prefs) async {
             if (size > 0 && measured) {
               await prefs.setInt(_pageSizePrefKey(key), size);
@@ -855,9 +893,8 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       if (partFile != null && await partFile.exists()) await partFile.delete();
       if (mounted) {
         setState(() {
-          _error = e is FormatException
-              ? 'This file is not a valid EPUB. Please contact support.'
-              : 'Could not download this EPUB. Please try again.';
+          // Offline, not bought, access ended, a broken file: said plainly.
+          _error = epubLoadErrorMessage(e);
           _isLoading = false;
         });
       }
@@ -879,12 +916,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         if (id == null) continue;
         final type = (h['annotation_type'] as String?) ?? 'highlight';
         final note = (h['note'] as String?)?.trim();
-        final boundsData = h['bounds_data'] as List?;
-        final cfi = (boundsData != null &&
-                boundsData.isNotEmpty &&
-                boundsData.first is Map)
-            ? ((boundsData.first as Map)['text'] as String? ?? '')
-            : '';
+        final cfi = epubLocationOfRow(h);
         if (type == 'note') {
           _standaloneNotes[id] = {
             'note': note ?? '',
@@ -924,7 +956,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       final bookmarks = await _bookmarkService.getBookmarks(widget.documentId!);
       for (final b in bookmarks) {
         final id = b['bookmark_id'] as String?;
-        final cfi = b['note'] as String? ?? '';
+        final cfi = epubLocationOfBookmark(b);
         if (id == null || !cfi.startsWith('epubcfi(')) continue;
         _bookmarkCfis[id] = cfi;
         final created = DateTime.tryParse('${b['created_at'] ?? ''}');
@@ -1011,6 +1043,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
           documentId: widget.documentId!,
           pageNumber: _bookmarkKey(cfi),
           note: cfi,
+          location: cfi,
         );
         if (!mounted) return;
         final id = result['bookmark_id'] as String?;
@@ -1047,7 +1080,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
         _bookmarkCfis.clear();
         for (final b in bookmarks) {
           final id = b['bookmark_id'] as String?;
-          final cfi = b['note'] as String? ?? '';
+          final cfi = epubLocationOfBookmark(b);
           if (id == null || !cfi.startsWith('epubcfi(')) continue;
           _bookmarkCfis[id] = cfi;
           final created = DateTime.tryParse('${b['created_at'] ?? ''}');
@@ -1132,6 +1165,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
             'page_number': 1
           }
         ],
+        location: a.hasLocation ? a.cfi : null,
       );
       final id = result['highlight_id'] as String?;
       if (id == null) return;
@@ -2129,6 +2163,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                   'page_number': 1
                 }
               ],
+        location: cfi != null && cfi.startsWith('epubcfi(') ? cfi : null,
       );
       final id = result['highlight_id'] as String?;
       if (id == null || !mounted) return;
@@ -2172,7 +2207,10 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
           // A location/search keyboard must not resize epub.js mid-navigation.
           resizeToAvoidBottomInset: false,
           backgroundColor: backgroundColor,
-          appBar: AppBar(
+          // Beside a video the video screen sets the status bar.
+          appBar: widget.embedded
+              ? null
+              : AppBar(
               toolbarHeight: 0,
               backgroundColor: _chromeVisible ? toolbarColor : pageColor,
               elevation: 0,
@@ -2287,6 +2325,8 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   /// Shows or hides the reader controls. The book keeps its size either
   /// way (see build), so the text never moves.
   void _toggleChrome() {
+    // The pane beside a video keeps its controls: its close button is there.
+    if (widget.embedded) return;
     if (_chromeVisible) FocusManager.instance.primaryFocus?.unfocus();
     setState(() => _chromeVisible = !_chromeVisible);
   }
@@ -2867,11 +2907,29 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
 
   Widget _buildToolbar(
       bool isDark, Color textColor, Color toolbarColor, bool isTablet) {
+    // Beside a video the toolbar is compact, so the page keeps its room.
+    final compact = widget.embedded;
+    final button = compact ? (isTablet ? 38.0 : 32.0) : (isTablet ? 44.0 : 36.0);
+    final glyph = compact ? (isTablet ? 19.0 : 17.0) : (isTablet ? 22.0 : 18.0);
+    final leading = GestureDetector(
+        onTap: compact ? widget.onClose : () => context.pop(),
+        behavior: HitTestBehavior.opaque,
+        child: Container(
+            width: button,
+            height: button,
+            decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: isDark ? AppColors.darkSurface : const Color(0xFFF5F5F5)),
+            child: Icon(compact ? Icons.close : Icons.arrow_back,
+                size: glyph, color: textColor)));
     return SafeArea(
       bottom: false,
       child: Container(
-        padding: EdgeInsets.symmetric(
-            horizontal: isTablet ? 16 : 12, vertical: isTablet ? 12 : 8),
+        padding: compact
+            ? EdgeInsets.symmetric(
+                horizontal: isTablet ? 10 : 8, vertical: isTablet ? 6 : 4)
+            : EdgeInsets.symmetric(
+                horizontal: isTablet ? 16 : 12, vertical: isTablet ? 12 : 8),
         decoration: BoxDecoration(
             color: toolbarColor,
             border: Border(
@@ -2882,25 +2940,16 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                     width: 0.5))),
         child: Column(children: [
           Row(children: [
-            GestureDetector(
-                onTap: () => context.pop(),
-                child: Container(
-                    width: isTablet ? 44 : 36,
-                    height: isTablet ? 44 : 36,
-                    decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: isDark
-                            ? AppColors.darkSurface
-                            : const Color(0xFFF5F5F5)),
-                    child: Icon(Icons.arrow_back,
-                        size: isTablet ? 22 : 18, color: textColor))),
+            compact ? Tooltip(message: 'Close reader', child: leading) : leading,
             SizedBox(width: isTablet ? 12 : 8),
             Expanded(
                 child: Text(widget.title,
                     style: TextStyle(
                         fontFamily: 'SF Pro Display',
                         fontWeight: FontWeight.w600,
-                        fontSize: isTablet ? 18 : 15,
+                        fontSize: compact
+                            ? (isTablet ? 15 : 13.5)
+                            : (isTablet ? 18 : 15),
                         color: textColor),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis)),
@@ -2909,8 +2958,8 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
               GestureDetector(
                   onTap: _toggleBookmark,
                   child: Container(
-                      width: isTablet ? 44 : 36,
-                      height: isTablet ? 44 : 36,
+                      width: button,
+                      height: button,
                       margin: EdgeInsets.only(right: isTablet ? 4 : 2),
                       decoration: BoxDecoration(
                           shape: BoxShape.circle,
@@ -2923,7 +2972,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                           _isCurrentLocationBookmarked
                               ? Icons.bookmark
                               : Icons.bookmark_border,
-                          size: isTablet ? 22 : 18,
+                          size: glyph,
                           color: _isCurrentLocationBookmarked
                               ? _readerAccent
                               : textColor))),
@@ -2931,8 +2980,8 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
             GestureDetector(
                 onTap: _toggleReadingMode,
                 child: Container(
-                    width: isTablet ? 44 : 36,
-                    height: isTablet ? 44 : 36,
+                    width: button,
+                    height: button,
                     margin: EdgeInsets.only(right: isTablet ? 4 : 2),
                     decoration: BoxDecoration(
                         shape: BoxShape.circle,
@@ -2943,7 +2992,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                                 : const Color(0xFFF5F5F5))),
                     child: Icon(
                         _isScrollMode ? Icons.view_day : Icons.auto_stories,
-                        size: isTablet ? 22 : 18,
+                        size: glyph,
                         color: _isScrollMode ? _readerAccent : textColor))),
             // Dark mode
             GestureDetector(
@@ -2951,8 +3000,8 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                     ? EpubReadingTheme.light
                     : EpubReadingTheme.dark),
                 child: Container(
-                    width: isTablet ? 44 : 36,
-                    height: isTablet ? 44 : 36,
+                    width: button,
+                    height: button,
                     margin: EdgeInsets.only(right: isTablet ? 4 : 2),
                     decoration: BoxDecoration(
                         shape: BoxShape.circle,
@@ -2963,14 +3012,16 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                                 : const Color(0xFFF5F5F5))),
                     child: Icon(
                         _isDarkMode ? Icons.light_mode : Icons.dark_mode,
-                        size: isTablet ? 22 : 18,
+                        size: glyph,
                         color: _isDarkMode ? _readerAccent : textColor))),
             // Search
             GestureDetector(
-                onTap: () => setState(() => _isSearchOpen = !_isSearchOpen),
+                onTap: widget.embedded
+                    ? _openSearchBar
+                    : () => setState(() => _isSearchOpen = !_isSearchOpen),
                 child: Container(
-                    width: isTablet ? 44 : 36,
-                    height: isTablet ? 44 : 36,
+                    width: button,
+                    height: button,
                     decoration: BoxDecoration(
                         shape: BoxShape.circle,
                         color: _isSearchOpen
@@ -2979,7 +3030,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                                 ? AppColors.darkSurface
                                 : const Color(0xFFF5F5F5))),
                     child: Icon(_isSearchOpen ? Icons.close : Icons.search,
-                        size: isTablet ? 22 : 18,
+                        size: glyph,
                         color: _isSearchOpen ? _readerAccent : textColor))),
           ]),
           if (_isSearchOpen) ...[
@@ -3007,55 +3058,73 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                         borderRadius: BorderRadius.circular(isTablet ? 12 : 8),
                         borderSide: BorderSide.none)),
                 textInputAction: TextInputAction.search,
-                onSubmitted: (value) async {
-                  if (value.trim().isNotEmpty &&
-                      _isEpubReady &&
-                      !_isSearchBusy) {
-                    _isSearchBusy = true;
-                    try {
-                      // A number can be a page to go to (offered first, as
-                      // in Apple Books) as well as text to find.
-                      final asPage = int.tryParse(value.trim());
-                      final pages = _pageInfo;
-                      final page = asPage != null &&
-                              pages != null &&
-                              asPage >= 1 &&
-                              asPage <= pages.total
-                          ? asPage
-                          : null;
-                      final results =
-                          await searchEpubBook(_epubController, value);
-                      if (!mounted) return;
-                      final choice = await showEpubSearchResults(
-                          context, results,
-                          page: page, totalPages: pages?.total, query: value);
-                      if (!mounted || choice == null) return;
-                      FocusManager.instance.primaryFocus?.unfocus();
-                      if (choice.page != null) {
-                        // Let the keyboard close first (it resizes the book).
-                        await Future<void>.delayed(
-                            const Duration(milliseconds: 350));
-                        if (mounted) await _jumpToPage(choice.page!);
-                      } else if (choice.cfi != null) {
-                        await Future<void>.delayed(
-                            const Duration(milliseconds: 350));
-                        if (mounted) _displayCfi(choice.cfi!, flash: true);
-                      }
-                    } catch (e) {
-                      if (mounted) {
-                        showAppDialog(context,
-                            message:
-                                'Search could not finish. Please try again.');
-                      }
-                    } finally {
-                      _isSearchBusy = false;
-                    }
-                  }
-                }),
+                onSubmitted: _runSearch),
           ],
         ]),
       ),
     );
+  }
+
+  /// Searches the book for [value] (a number is also offered as a page to
+  /// go to), shows the results and goes to the one picked.
+  Future<void> _runSearch(String value) async {
+    if (value.trim().isNotEmpty &&
+        _isEpubReady &&
+        !_isSearchBusy) {
+      _isSearchBusy = true;
+      try {
+        // A number can be a page to go to (offered first, as
+        // in Apple Books) as well as text to find.
+        final asPage = int.tryParse(value.trim());
+        final pages = _pageInfo;
+        final page = asPage != null &&
+                pages != null &&
+                asPage >= 1 &&
+                asPage <= pages.total
+            ? asPage
+            : null;
+        final results =
+            await searchEpubBook(_epubController, value);
+        if (!mounted) return;
+        final choice = await showEpubSearchResults(
+            context, results,
+            page: page, totalPages: pages?.total, query: value);
+        if (!mounted || choice == null) return;
+        FocusManager.instance.primaryFocus?.unfocus();
+        if (choice.page != null) {
+          // Let the keyboard close first (it resizes the book).
+          await Future<void>.delayed(
+              const Duration(milliseconds: 350));
+          if (mounted) await _jumpToPage(choice.page!);
+        } else if (choice.cfi != null) {
+          await Future<void>.delayed(
+              const Duration(milliseconds: 350));
+          if (mounted) _displayCfi(choice.cfi!, flash: true);
+        }
+      } catch (e) {
+        if (mounted) {
+          showAppDialog(context,
+              message:
+                  'Search could not finish. Please try again.');
+        }
+      } finally {
+        _isSearchBusy = false;
+      }
+    }
+  }
+
+  /// Beside a video: the search field opens above the keyboard (see
+  /// showEpubSearchBar), so the pane keeps its size while typing.
+  Future<void> _openSearchBar() async {
+    final value = await showEpubSearchBar(context,
+        dark: readingThemeIsDark(_readingTheme,
+            Provider.of<ThemeProvider>(context, listen: false).isDarkMode),
+        accent: _readerAccent,
+        hint: _pageInfo != null
+            ? 'Search the book or enter a page number'
+            : 'Search in book...');
+    if (!mounted || value == null) return;
+    await _runSearch(value);
   }
 
   Widget _buildBottomActionBar(bool isDark, bool isTablet) {
@@ -3072,8 +3141,10 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                   width: 0.5))),
       child: SafeArea(
           top: false,
-          child:
-              Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+          // An equal share each, smaller only where they do not fit (narrow
+          // phones, the pane beside a video), as in the PDF reader.
+          child: Row(children: [
+            for (final action in <Widget>[
             _bottomAction(
                 Icons.border_color,
                 'Highlight',
@@ -3110,6 +3181,10 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                 _showAppearanceSettings, isDark, isTablet),
             _bottomAction(Icons.menu_book_outlined, 'Contents', _readerAccent,
                 _showNavigation, isDark, isTablet),
+            ])
+              Expanded(
+                  child: Center(
+                      child: FittedBox(fit: BoxFit.scaleDown, child: action))),
           ])),
     );
   }
@@ -3595,12 +3670,20 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   }
 
   Widget _buildError(Color textColor, bool isTablet) {
+    // Scrolls rather than overflows in a short pane beside a video.
     return Center(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-      Icon(Icons.error_outline, size: isTablet ? 64 : 48, color: Colors.grey),
+        child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+      Icon(Icons.error_outline,
+          size: widget.embedded ? 40 : (isTablet ? 64 : 48),
+          color: Colors.grey),
       SizedBox(height: isTablet ? 21 : 16),
       Text(_error!,
-          style: TextStyle(fontSize: isTablet ? 20 : 16, color: textColor)),
+          textAlign: TextAlign.center,
+          style: TextStyle(
+              fontSize: widget.embedded ? 15 : (isTablet ? 20 : 16),
+              color: textColor)),
       SizedBox(height: isTablet ? 21 : 16),
       ElevatedButton(
           onPressed: () {
@@ -3618,7 +3701,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
             _loadEpub();
           },
           child: const Text('Retry')),
-    ]));
+    ])));
   }
 }
 

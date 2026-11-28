@@ -4,7 +4,6 @@ import 'dart:isolate';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:go_router/go_router.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:syncfusion_flutter_pdfviewer/pdfviewer.dart';
@@ -23,6 +22,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
 import 'package:pgme/core/providers/mini_player_provider.dart';
 import 'package:pgme/features/notes/widgets/bookmarks_drawer.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
 
 class PdfViewerScreen extends StatefulWidget {
   /// Document ID — used to fetch the URL from the backend (with access control).
@@ -2541,7 +2541,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                                                   ),
                                                   TextButton(
                                                     onPressed: () => Navigator.pop(dialogContext, true),
-                                                    child: Text(
+                                                    child: const Text(
                                                       'Remove',
                                                       style: TextStyle(color: AppColors.error),
                                                     ),
@@ -2839,7 +2839,8 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                 Tooltip(
                   message: 'Go back',
                   child: GestureDetector(
-                    onTap: () => context.pop(),
+                    // Pops, or Home when the reader was opened alone.
+                    onTap: () => AppBack.press(context),
                     child: Container(
                       width: isTablet ? 44 : 36,
                       height: isTablet ? 44 : 36,
@@ -2850,7 +2851,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                             : const Color(0xFFF5F5F5),
                       ),
                       child: Icon(
-                        Icons.arrow_back,
+                        AppBackButton.glyph,
                         size: isTablet ? 22 : 18,
                         color: textColor,
                       ),
@@ -3072,11 +3073,11 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
       ScaffoldMessenger.of(context)
         ..clearSnackBars()
         ..showSnackBar(
-          SnackBar(
-            content: const Text('Select text first by long-pressing on it'),
-            duration: const Duration(seconds: 2),
+          const SnackBar(
+            content: Text('Select text first by long-pressing on it'),
+            duration: Duration(seconds: 2),
             behavior: SnackBarBehavior.floating,
-            margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            margin: EdgeInsets.fromLTRB(16, 0, 16, 8),
           ),
         );
       return;

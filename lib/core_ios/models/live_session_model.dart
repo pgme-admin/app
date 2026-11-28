@@ -2,6 +2,42 @@ import 'package:json_annotation/json_annotation.dart';
 
 part 'live_session_model.g.dart';
 
+/// A package whose subscribers a session lets in (backend `access_packages`).
+class SessionAccessPackage {
+  final String id;
+  final String name;
+
+  const SessionAccessPackage({required this.id, required this.name});
+
+  factory SessionAccessPackage.fromJson(Map<String, dynamic> json) => SessionAccessPackage(
+        id: (json['id'] ?? json['_id'] ?? '').toString(),
+        name: (json['name'] ?? '').toString(),
+      );
+
+  Map<String, dynamic> toJson() => {'id': id, 'name': name};
+}
+
+// Who can join a session. Missing or unknown values mean 'everyone', so the
+// app keeps working against a backend that predates these fields.
+String _accessModeFromJson(Object? value) =>
+    value == 'subscribers_free' || value == 'subscribers_only' ? value as String : 'everyone';
+
+List<SessionAccessPackage> _accessPackagesFromJson(Object? value) => value is List
+    ? value
+        .whereType<Map>()
+        .map((e) => SessionAccessPackage.fromJson(Map<String, dynamic>.from(e)))
+        .where((p) => p.name.isNotEmpty)
+        .toList()
+    : const [];
+
+List<Map<String, dynamic>> _accessPackagesToJson(List<SessionAccessPackage> list) =>
+    list.map((p) => p.toJson()).toList();
+
+SessionAccessPackage? _accessPackageFromJson(Object? value) =>
+    value is Map ? SessionAccessPackage.fromJson(Map<String, dynamic>.from(value)) : null;
+
+Map<String, dynamic>? _accessPackageToJson(SessionAccessPackage? p) => p?.toJson();
+
 @JsonSerializable()
 class LiveSessionModel {
   @JsonKey(name: 'session_id')
@@ -102,6 +138,25 @@ class LiveSessionModel {
   @JsonKey(name: 'updatedAt')
   final String? updatedAt;
 
+  /// 'everyone' (default), 'subscribers_free' or 'subscribers_only'.
+  @JsonKey(name: 'access_mode', fromJson: _accessModeFromJson)
+  final String accessMode;
+
+  /// The packages whose subscribers can join (empty for 'everyone').
+  @JsonKey(name: 'access_packages', fromJson: _accessPackagesFromJson, toJson: _accessPackagesToJson)
+  final List<SessionAccessPackage> accessPackages;
+
+  /// Signed-in student only: the session is included with their package.
+  @JsonKey(name: 'included_for_you', defaultValue: false)
+  final bool includedForYou;
+
+  @JsonKey(name: 'included_via_package', fromJson: _accessPackageFromJson, toJson: _accessPackageToJson)
+  final SessionAccessPackage? includedViaPackage;
+
+  /// The session's own price (price is 0 for an included student).
+  @JsonKey(name: 'list_price')
+  final int? listPrice;
+
   LiveSessionModel({
     required this.sessionId,
     required this.title,
@@ -137,12 +192,49 @@ class LiveSessionModel {
     this.allowJoinBeforeHost,
     this.createdAt,
     this.updatedAt,
+    this.accessMode = 'everyone',
+    this.accessPackages = const [],
+    this.includedForYou = false,
+    this.includedViaPackage,
+    this.listPrice,
   });
 
   factory LiveSessionModel.fromJson(Map<String, dynamic> json) =>
       _$LiveSessionModelFromJson(json);
 
   Map<String, dynamic> toJson() => _$LiveSessionModelToJson(this);
+
+  /// A package rule applies (subscribers free, or subscribers only).
+  bool get hasAccessRule => accessMode != 'everyone';
+
+  bool get isSubscribersOnly => accessMode == 'subscribers_only';
+
+  bool get isFreeForSubscribers => accessMode == 'subscribers_free';
+
+  /// Only subscribers can get in and this student is not one: no pay path.
+  bool get needsSubscription => isSubscribersOnly && !includedForYou;
+
+  /// "Theory Package", "Theory Package or Combo".
+  String get accessPackageNames {
+    final names = accessPackages.map((p) => p.name).where((n) => n.isNotEmpty).toList();
+    if (names.isEmpty) return 'package';
+    if (names.length == 1) return names.first;
+    return '${names.sublist(0, names.length - 1).join(', ')} or ${names.last}';
+  }
+
+  String get includedPackageName =>
+      includedViaPackage?.name ?? (accessPackages.isNotEmpty ? accessPackages.first.name : 'package');
+
+  /// The package to open from "View package" (the first one named).
+  String? get accessPackageId => accessPackages.isNotEmpty ? accessPackages.first.id : null;
+
+  /// One line for cards and banners; null when no package rule applies.
+  String? get accessLabel {
+    if (!hasAccessRule) return null;
+    if (includedForYou) return 'Included with your $includedPackageName subscription';
+    if (isSubscribersOnly) return 'For $accessPackageNames subscribers';
+    return 'Free for $accessPackageNames subscribers';
+  }
 
   LiveSessionModel copyWith({
     String? sessionId,
@@ -179,6 +271,11 @@ class LiveSessionModel {
     bool? allowJoinBeforeHost,
     String? createdAt,
     String? updatedAt,
+    String? accessMode,
+    List<SessionAccessPackage>? accessPackages,
+    bool? includedForYou,
+    SessionAccessPackage? includedViaPackage,
+    int? listPrice,
   }) {
     return LiveSessionModel(
       sessionId: sessionId ?? this.sessionId,
@@ -215,6 +312,11 @@ class LiveSessionModel {
       allowJoinBeforeHost: allowJoinBeforeHost ?? this.allowJoinBeforeHost,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
+      accessMode: accessMode ?? this.accessMode,
+      accessPackages: accessPackages ?? this.accessPackages,
+      includedForYou: includedForYou ?? this.includedForYou,
+      includedViaPackage: includedViaPackage ?? this.includedViaPackage,
+      listPrice: listPrice ?? this.listPrice,
     );
   }
 }

@@ -48,6 +48,11 @@ LiveSessionModel _$LiveSessionModelFromJson(Map<String, dynamic> json) =>
       allowJoinBeforeHost: json['allow_join_before_host'] as bool?,
       createdAt: json['createdAt'] as String?,
       updatedAt: json['updatedAt'] as String?,
+      accessMode: _accessModeFromJson(json['access_mode']),
+      accessPackages: _accessPackagesFromJson(json['access_packages']),
+      includedForYou: json['included_for_you'] as bool? ?? false,
+      includedViaPackage: _accessPackageFromJson(json['included_via_package']),
+      listPrice: (json['list_price'] as num?)?.toInt(),
     );
 
 Map<String, dynamic> _$LiveSessionModelToJson(LiveSessionModel instance) =>
@@ -86,4 +91,9 @@ Map<String, dynamic> _$LiveSessionModelToJson(LiveSessionModel instance) =>
       'allow_join_before_host': instance.allowJoinBeforeHost,
       'createdAt': instance.createdAt,
       'updatedAt': instance.updatedAt,
+      'access_mode': instance.accessMode,
+      'access_packages': _accessPackagesToJson(instance.accessPackages),
+      'included_for_you': instance.includedForYou,
+      'included_via_package': _accessPackageToJson(instance.includedViaPackage),
+      'list_price': instance.listPrice,
     };

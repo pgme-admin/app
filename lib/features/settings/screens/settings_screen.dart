@@ -8,6 +8,7 @@ import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/services/app_settings_service.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
+import 'package:pgme/core/widgets/tappable.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -80,24 +81,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
             color: headerColor,
             child: Stack(
               children: [
-                // Back Arrow
+                // Back, centred on the title's line (same top, the title
+                // line is fontSize tall)
                 Positioned(
-                  top: topPadding + 16,
+                  top: topPadding + 16 + ((isTablet ? 25 : 20) - AppBackButton.defaultBoxSize) / 2,
                   left: isTablet ? hPadding : 16,
-                  child: GestureDetector(
-                    onTap: () {
-                      context.pop();
-                    },
-                    child: SizedBox(
-                      width: isTablet ? 30 : 24,
-                      height: isTablet ? 30 : 24,
-                      child: Icon(
-                        Icons.arrow_back,
-                        size: isTablet ? 30 : 24,
-                        color: textColor,
-                      ),
-                    ),
-                  ),
+                  child: AppBackButton(color: textColor),
                 ),
                 // Title
                 Positioned(

@@ -4,6 +4,50 @@ import 'package:pgme/core_ios/constants/api_constants.dart';
 import 'package:pgme/core_ios/models/session_access_model.dart';
 import 'package:pgme/core_ios/services/api_service.dart';
 
+/// A refusal from the live-session access rule (backend `error_code`):
+/// SUBSCRIPTION_REQUIRED (only package subscribers may join; [packages] names
+/// them), ALREADY_INCLUDED (a subscriber tried to pay) or PAYMENT_REQUIRED.
+class SessionAccessException implements Exception {
+  final String code;
+  final String message;
+  final List<Map<String, dynamic>> packages;
+
+  const SessionAccessException(this.code, this.message, {this.packages = const []});
+
+  static const codes = {'SUBSCRIPTION_REQUIRED', 'ALREADY_INCLUDED', 'PAYMENT_REQUIRED'};
+
+  bool get subscriptionRequired => code == 'SUBSCRIPTION_REQUIRED';
+
+  /// The first package named in the refusal, if any.
+  String? get packageId => packages.isNotEmpty ? packages.first['id']?.toString() : null;
+
+  /// "Theory Package" or "Theory Package or Combo".
+  String get packageNames {
+    final names = packages.map((p) => (p['name'] ?? '').toString()).where((n) => n.isNotEmpty).toList();
+    if (names.isEmpty) return 'package';
+    if (names.length == 1) return names.first;
+    return '${names.sublist(0, names.length - 1).join(', ')} or ${names.last}';
+  }
+
+  /// The refusal in a DioException, or null when it is any other error.
+  static SessionAccessException? fromDio(DioException e) {
+    final data = e.response?.data;
+    if (data is! Map) return null;
+    final code = data['error_code'];
+    if (code is! String || !codes.contains(code)) return null;
+    final details = data['details'];
+    final raw = details is Map ? details['packages'] : null;
+    final packages = raw is List
+        ? raw.whereType<Map>().map((m) => Map<String, dynamic>.from(m)).toList()
+        : const <Map<String, dynamic>>[];
+    final message = data['message'] is String ? data['message'] as String : 'This live session is only for package subscribers.';
+    return SessionAccessException(code, message, packages: packages);
+  }
+
+  @override
+  String toString() => message;
+}
+
 class SessionAccessService {
   final ApiService _apiService = ApiService();
 
@@ -53,6 +97,8 @@ class SessionAccessService {
       throw Exception('Failed to join session');
     } on DioException catch (e) {
       debugPrint('Join session error: $e');
+      final refusal = SessionAccessException.fromDio(e);
+      if (refusal != null) throw refusal;
       throw Exception(_apiService.getErrorMessage(e));
     } catch (e) {
       debugPrint('Unexpected error: $e');
@@ -133,6 +179,8 @@ class SessionAccessService {
       throw Exception('Failed to enroll in session');
     } on DioException catch (e) {
       debugPrint('Enroll in session error: $e');
+      final refusal = SessionAccessException.fromDio(e);
+      if (refusal != null) throw refusal;
       throw Exception(_apiService.getErrorMessage(e));
     }
   }

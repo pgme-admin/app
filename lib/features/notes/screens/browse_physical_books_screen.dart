@@ -11,6 +11,9 @@ import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/features/books/providers/book_provider.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
+import 'package:pgme/core/widgets/tappable.dart';
+import 'package:pgme/core/utils/display_format.dart';
+import 'package:pgme/core/widgets/skeletons.dart';
 
 class BrowsePhysicalBooksScreen extends StatefulWidget {
   const BrowsePhysicalBooksScreen({super.key});
@@ -110,18 +113,7 @@ class _BrowsePhysicalBooksScreenState extends State<BrowsePhysicalBooksScreen> {
             child: Row(
               children: [
                 // Back Arrow
-                GestureDetector(
-                  onTap: () => context.pop(),
-                  child: SizedBox(
-                    width: isTablet ? 30 : 24,
-                    height: isTablet ? 30 : 24,
-                    child: Icon(
-                      Icons.arrow_back,
-                      size: isTablet ? 30 : 24,
-                      color: textColor,
-                    ),
-                  ),
-                ),
+                AppBackButton(color: textColor, boxSize: isTablet ? 30 : 24),
                 const Spacer(),
                 // Title
                 Text(
@@ -324,7 +316,13 @@ class _BrowsePhysicalBooksScreenState extends State<BrowsePhysicalBooksScreen> {
             child: Consumer<BookProvider>(
               builder: (context, provider, _) {
                 if (provider.isLoadingBooks && provider.books.isEmpty) {
-                  return const Center(child: CircularProgressIndicator());
+                  // Tiles in the grid's shape while the books load.
+                  return SkeletonGrid(
+                    crossAxisCount: isTablet ? 3 : 2,
+                    spacing: isTablet ? 20 : 16,
+                    childAspectRatio: 16 / 9,
+                    padding: EdgeInsets.symmetric(horizontal: hPadding),
+                  );
                 }
 
                 if (provider.booksError != null && provider.books.isEmpty) {
@@ -557,7 +555,7 @@ class _BrowsePhysicalBooksScreenState extends State<BrowsePhysicalBooksScreen> {
                       children: [
                         Flexible(
                           child: Text(
-                            '\u{20B9}${book.actualPrice}',
+                            formatInr(book.actualPrice),
                             style: TextStyle(
                               fontFamily: 'Poppins',
                               fontWeight: FontWeight.w600,
@@ -571,7 +569,7 @@ class _BrowsePhysicalBooksScreenState extends State<BrowsePhysicalBooksScreen> {
                         if (book.hasDiscount) ...[
                           SizedBox(width: isTablet ? 6 : 4),
                           Text(
-                            '\u{20B9}${book.originalPrice}',
+                            formatInr(book.originalPrice ?? book.price),
                             style: TextStyle(
                               fontFamily: 'Poppins',
                               fontWeight: FontWeight.w400,

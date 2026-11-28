@@ -1,7 +1,6 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import 'package:pgme/core/models/book_request_model.dart';
@@ -9,6 +8,10 @@ import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/features/books/providers/book_provider.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
+import 'package:pgme/core/widgets/tappable.dart';
+import 'package:pgme/core/utils/display_format.dart';
+import 'package:pgme/core/widgets/skeletons.dart';
+import 'package:pgme/core/widgets/state_views.dart';
 
 class BookRequestsScreen extends StatefulWidget {
   const BookRequestsScreen({super.key});
@@ -67,10 +70,7 @@ class _BookRequestsScreenState extends State<BookRequestsScreen> {
             padding: EdgeInsets.only(top: topPadding + (isTablet ? 21 : 16), left: hPadding, right: hPadding),
             child: Row(
               children: [
-                GestureDetector(
-                  onTap: () => context.pop(),
-                  child: Icon(Icons.arrow_back, size: isTablet ? 30 : 24, color: textColor),
-                ),
+                AppBackButton(color: textColor),
                 const Spacer(),
                 Text(
                   Platform.isIOS ? 'Book Requests' : 'My Orders',
@@ -82,7 +82,7 @@ class _BookRequestsScreenState extends State<BookRequestsScreen> {
                   ),
                 ),
                 const Spacer(),
-                SizedBox(width: isTablet ? 30 : 24),
+                const SizedBox(width: AppBackButton.defaultBoxSize), // mirrors the back button
               ],
             ),
           ),
@@ -94,28 +94,18 @@ class _BookRequestsScreenState extends State<BookRequestsScreen> {
             child: Consumer<BookProvider>(
               builder: (context, provider, _) {
                 if (provider.isLoadingOrders && provider.orders.isEmpty) {
-                  return const Center(child: CircularProgressIndicator());
+                  // Order cards in the list's shape while orders load.
+                  return SkeletonRowList(
+                    itemCount: 4,
+                    rowHeight: isTablet ? 120 : 96,
+                    padding: EdgeInsets.symmetric(horizontal: hPadding),
+                  );
                 }
 
                 if (provider.ordersError != null && provider.orders.isEmpty) {
-                  return Center(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(Icons.error_outline, size: isTablet ? 64 : 48, color: secondaryTextColor),
-                        SizedBox(height: isTablet ? 21 : 16),
-                        Text(
-                          provider.ordersError!,
-                          style: TextStyle(color: secondaryTextColor, fontSize: isTablet ? 17 : 14),
-                          textAlign: TextAlign.center,
-                        ),
-                        SizedBox(height: isTablet ? 21 : 16),
-                        ElevatedButton(
-                          onPressed: () => provider.loadOrders(refresh: true),
-                          child: const Text('Retry'),
-                        ),
-                      ],
-                    ),
+                  return AppErrorState(
+                    message: friendlyErrorMessage(provider.ordersError),
+                    onRetry: () => provider.loadOrders(refresh: true),
                   );
                 }
 
@@ -319,7 +309,7 @@ class _BookRequestsScreenState extends State<BookRequestsScreen> {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 Text(
-                  '\u{20B9}${order.totalAmount}',
+                  formatInr(order.totalAmount),
                   style: TextStyle(
                     fontFamily: 'Poppins',
                     fontWeight: FontWeight.w600,
@@ -488,7 +478,7 @@ class _BookRequestsScreenState extends State<BookRequestsScreen> {
                             overflow: TextOverflow.ellipsis,
                           ),
                           Text(
-                            'Qty: ${item.quantity} × \u{20B9}${item.price}',
+                            'Qty: ${item.quantity} × ${formatInr(item.price)}',
                             style: TextStyle(
                               fontSize: isTablet ? 15 : 12,
                               color: secondaryTextColor,
@@ -498,7 +488,7 @@ class _BookRequestsScreenState extends State<BookRequestsScreen> {
                       ),
                     ),
                     Text(
-                      '\u{20B9}${(item.quantity * item.price).toStringAsFixed(0)}',
+                      formatInr(item.quantity * item.price),
                       style: TextStyle(
                         fontFamily: 'Poppins',
                         fontWeight: FontWeight.w500,
@@ -515,9 +505,9 @@ class _BookRequestsScreenState extends State<BookRequestsScreen> {
         SizedBox(height: isTablet ? 10 : 8),
 
         // Subtotal, Shipping, Total
-        _buildPriceRow('Subtotal', '\u{20B9}${order.subtotal ?? (order.totalAmount - 50)}', secondaryTextColor, isTablet),
+        _buildPriceRow('Subtotal', formatInr(order.subtotal ?? (order.totalAmount - 50)), secondaryTextColor, isTablet),
         SizedBox(height: isTablet ? 5 : 4),
-        _buildPriceRow('Shipping', '\u{20B9}${order.shippingCost ?? 50}', secondaryTextColor, isTablet),
+        _buildPriceRow('Shipping', formatInr(order.shippingCost ?? 50), secondaryTextColor, isTablet),
         SizedBox(height: isTablet ? 10 : 8),
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -532,7 +522,7 @@ class _BookRequestsScreenState extends State<BookRequestsScreen> {
               ),
             ),
             Text(
-              '\u{20B9}${order.totalAmount}',
+              formatInr(order.totalAmount),
               style: TextStyle(
                 fontFamily: 'Poppins',
                 fontWeight: FontWeight.w600,

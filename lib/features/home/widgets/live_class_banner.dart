@@ -1,4 +1,5 @@
-import 'dart:async';
+import 'dart:io' show Platform;
+
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
@@ -6,117 +7,70 @@ import 'package:pgme/core/models/live_session_model.dart';
 import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
-import 'package:pgme/core/widgets/live_label.dart';
+import 'package:pgme/features/sessions/session_cta.dart';
+import 'package:pgme/features/sessions/session_schedule.dart';
+import 'package:pgme/features/sessions/widgets/session_timing_widgets.dart';
+import 'package:pgme/features/sessions/widgets/subscription_required_sheet.dart';
 
-class LiveClassBanner extends StatefulWidget {
+/// A live session in the home carousel. Its state comes from the shared
+/// session state function (features/sessions/session_schedule.dart): the
+/// LIVE beam only while the server says the class is live, "Click here to
+/// join" only while joining is open (it opens the session page with
+/// ?join=1, which joins straight away, registering first when that is
+/// free), IST times. The words are session_cta.dart's, as on the Live now
+/// card.
+class LiveClassBanner extends StatelessWidget {
   final LiveSessionModel session;
+
+  /// When [session] was fetched, on ServerClock (optional).
+  final DateTime? fetchedAt;
 
   const LiveClassBanner({
     super.key,
     required this.session,
+    this.fetchedAt,
   });
 
-  @override
-  State<LiveClassBanner> createState() => _LiveClassBannerState();
-}
-
-class _LiveClassBannerState extends State<LiveClassBanner> {
-  Timer? _countdownTimer;
-  Duration _timeUntilStart = Duration.zero;
-  bool _canJoin = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _startCountdown();
-  }
-
-  @override
-  void dispose() {
-    _countdownTimer?.cancel();
-    super.dispose();
-  }
-
-  void _startCountdown() {
-    _updateTimeUntilStart();
-
-    // Update every second
-    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (mounted) {
-        _updateTimeUntilStart();
-      }
-    });
-  }
-
-  void _updateTimeUntilStart() {
-    final now = DateTime.now();
-    final startTime = DateTime.parse(widget.session.scheduledStartTime).toLocal();
-
-    setState(() {
-      _timeUntilStart = startTime.difference(now);
-
-      // Can join if: status is "live" OR 10 minutes or less until start
-      _canJoin = widget.session.status == 'live' ||
-          (_timeUntilStart.inMinutes <= 10 && _timeUntilStart.inSeconds > 0);
-    });
-  }
-
-  String _formatScheduledTime() {
-    try {
-      final startTime = DateTime.parse(widget.session.scheduledStartTime).toLocal();
-      final now = DateTime.now();
-
-      // Check if today
-      if (startTime.year == now.year &&
-          startTime.month == now.month &&
-          startTime.day == now.day) {
-        final hour = startTime.hour;
-        final minute = startTime.minute.toString().padLeft(2, '0');
-        final period = hour >= 12 ? 'PM' : 'AM';
-        final hour12 = hour > 12 ? hour - 12 : (hour == 0 ? 12 : hour);
-
-        return 'Starts Today - $hour12:$minute $period';
-      } else {
-        // Tomorrow or later
-        final day = startTime.day;
-        final month = _getMonthName(startTime.month);
-        return 'Starts $month $day';
-      }
-    } catch (e) {
-      return 'Upcoming';
+  void _join(BuildContext context) {
+    if (session.needsSubscription) {
+      // Only package subscribers may join and this student is not one.
+      openAccessPackage(context, session.accessPackageId);
+      return;
     }
+    context.push('/session/${session.sessionId}?join=1');
   }
 
-  String _getMonthName(int month) {
-    const months = [
-      'Jan',
-      'Feb',
-      'Mar',
-      'Apr',
-      'May',
-      'Jun',
-      'Jul',
-      'Aug',
-      'Sep',
-      'Oct',
-      'Nov',
-      'Dec'
-    ];
-    return months[month - 1];
+  void _viewDetails(BuildContext context) {
+    context.push('/session/${session.sessionId}');
   }
 
-  void _joinSession() {
-    // Navigate to session details - it handles enrollment/payment/join flow
-    context.push('/session/${widget.session.sessionId}');
-  }
-
-  void _viewDetails() {
-    // Navigate to session details screen with session ID
-    context.push('/session/${widget.session.sessionId}');
+  /// Short enough for the small banner button.
+  static String _joinButtonLabel(SessionTiming timing, LiveSessionModel session) {
+    if (timing.canJoin) return joinWindowLabel(seatFromListing(session), isIOS: Platform.isIOS);
+    switch (timing.phase) {
+      case SessionPhase.opensSoon:
+        return 'Opens in ${formatCountdown(timing.joinOpensAt!.difference(timing.now))}';
+      case SessionPhase.completed:
+      case SessionPhase.seriesCompleted:
+      case SessionPhase.cancelled:
+        return timing.badgeText;
+      case SessionPhase.programme:
+        return 'Join not available';
+      default:
+        return 'Not open yet';
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    return SessionTimingBuilder(
+      session: session,
+      fetchedAt: fetchedAt,
+      builder: (context, timing) => _build(context, timing),
+    );
+  }
+
+  Widget _build(BuildContext context, SessionTiming timing) {
     final themeProvider = Provider.of<ThemeProvider>(context);
     final isDark = themeProvider.isDarkMode;
     final isTablet = ResponsiveHelper.isTablet(context);
@@ -159,9 +113,9 @@ class _LiveClassBannerState extends State<LiveClassBanner> {
                       children: [
                         // Background image
                         Positioned.fill(
-                          child: widget.session.thumbnailUrl != null
+                          child: session.thumbnailUrl != null
                               ? Image.network(
-                                  widget.session.thumbnailUrl!,
+                                  session.thumbnailUrl!,
                                   width: double.infinity,
                                   height: double.infinity,
                                   fit: BoxFit.cover,
@@ -189,12 +143,20 @@ class _LiveClassBannerState extends State<LiveClassBanner> {
                         Positioned(
                           top: isTablet ? 14 : 8,
                           left: isTablet ? 14 : 8,
-                          child: LiveLabel(
-                            isLive: widget.session.status == 'live',
+                          child: SessionStatusBadge(
+                            timing: timing,
                             fontSize: badgeFontSize,
                             borderRadius: isTablet ? 8 : 6,
                           ),
                         ),
+
+                        // Who can join (package rule), top-right
+                        if (session.hasAccessRule)
+                          Positioned(
+                            top: isTablet ? 14 : 8,
+                            right: isTablet ? 14 : 8,
+                            child: SessionAccessChip(session: session, fontSize: badgeFontSize, isTablet: isTablet),
+                          ),
                       ],
                     ),
                   ),
@@ -213,7 +175,7 @@ class _LiveClassBannerState extends State<LiveClassBanner> {
                   children: [
                     // Title
                     Text(
-                      widget.session.title,
+                      session.title,
                       style: TextStyle(
                         fontFamily: 'Poppins',
                         fontWeight: FontWeight.w600,
@@ -227,9 +189,9 @@ class _LiveClassBannerState extends State<LiveClassBanner> {
 
                     // Timing
                     Text(
-                      widget.session.status == 'live'
-                          ? 'Live Now'
-                          : _formatScheduledTime(),
+                      timing.cardLine,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontFamily: 'Poppins',
                         fontWeight: FontWeight.w400,
@@ -244,31 +206,38 @@ class _LiveClassBannerState extends State<LiveClassBanner> {
                     // Buttons
                     Row(
                       children: [
-                        // Join Button
-                        GestureDetector(
-                          onTap: _canJoin ? _joinSession : null,
-                          child: Container(
-                            padding: EdgeInsets.symmetric(
-                              horizontal: buttonPaddingH,
-                              vertical: buttonPaddingV,
-                            ),
-                            decoration: BoxDecoration(
-                              color: _canJoin
-                                  ? (widget.session.status == 'live'
-                                      ? Colors.green
-                                      : const Color(0xFF2470E4))
-                                  : Colors.grey,
-                              borderRadius: BorderRadius.circular(isTablet ? 10 : 7),
-                            ),
-                            child: Text(
-                              widget.session.status == 'live'
-                                  ? 'Join Now'
-                                  : 'Join Live',
-                              style: TextStyle(
-                                fontFamily: 'Poppins',
-                                fontWeight: FontWeight.w500,
-                                fontSize: buttonFontSize,
-                                color: Colors.white,
+                        // Join Button: "Join now" only while joining is
+                        // open; otherwise disabled and says why.
+                        Flexible(
+                          child: Semantics(
+                            button: true,
+                            enabled: timing.canJoin,
+                            child: GestureDetector(
+                              onTap: timing.canJoin ? () => _join(context) : null,
+                              child: Container(
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: buttonPaddingH,
+                                  vertical: buttonPaddingV,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: timing.canJoin
+                                      ? (timing.showsLiveBeam
+                                          ? Colors.green
+                                          : const Color(0xFF2470E4))
+                                      : Colors.grey,
+                                  borderRadius: BorderRadius.circular(isTablet ? 10 : 7),
+                                ),
+                                child: Text(
+                                  _joinButtonLabel(timing, session),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontFamily: 'Poppins',
+                                    fontWeight: FontWeight.w500,
+                                    fontSize: buttonFontSize,
+                                    color: Colors.white,
+                                  ),
+                                ),
                               ),
                             ),
                           ),
@@ -277,7 +246,7 @@ class _LiveClassBannerState extends State<LiveClassBanner> {
 
                         // View Details Button
                         GestureDetector(
-                          onTap: _viewDetails,
+                          onTap: () => _viewDetails(context),
                           child: Container(
                             padding: EdgeInsets.symmetric(
                               horizontal: buttonPaddingH,
@@ -309,6 +278,64 @@ class _LiveClassBannerState extends State<LiveClassBanner> {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// "Included", "Subscribers only" or "Free for subscribers" on the banner
+/// image; the details screen says it in full.
+/// "Included" / "Subscribers only" / "Free for subscribers" on a session card.
+/// Shared by the home banner and the series session cards.
+class SessionAccessChip extends StatelessWidget {
+  final LiveSessionModel session;
+  final double fontSize;
+  final bool isTablet;
+
+  const SessionAccessChip({super.key, required this.session, required this.fontSize, required this.isTablet});
+
+  @override
+  Widget build(BuildContext context) {
+    final String label;
+    final Color color;
+    if (session.includedForYou) {
+      label = 'Included';
+      color = const Color(0xFF10B981);
+    } else if (session.isSubscribersOnly) {
+      label = 'Subscribers only';
+      color = const Color(0xFF2470E4);
+    } else {
+      label = 'Free for subscribers';
+      color = const Color(0xFF10B981);
+    }
+    return Semantics(
+      label: session.accessLabel ?? label,
+      child: Container(
+        constraints: BoxConstraints(maxWidth: isTablet ? 260 : 170),
+        padding: EdgeInsets.symmetric(horizontal: isTablet ? 12 : 8, vertical: isTablet ? 6 : 4),
+        decoration: BoxDecoration(
+          color: color,
+          borderRadius: BorderRadius.circular(isTablet ? 8 : 6),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              session.isSubscribersOnly && !session.includedForYou ? Icons.lock : Icons.workspace_premium_outlined,
+              color: Colors.white,
+              size: fontSize + 2,
+            ),
+            const SizedBox(width: 4),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontFamily: 'Poppins', fontWeight: FontWeight.w600, fontSize: fontSize, color: Colors.white),
+              ),
+            ),
+          ],
         ),
       ),
     );

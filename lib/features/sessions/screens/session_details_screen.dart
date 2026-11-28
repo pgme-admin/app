@@ -7,6 +7,7 @@ import 'package:pgme/core/models/live_session_model.dart';
 import 'package:pgme/core/models/session_access_model.dart';
 import 'package:pgme/core/models/gateway_models.dart';
 import 'package:pgme/core/providers/theme_provider.dart';
+import 'package:pgme/core/services/api_service.dart';
 import 'package:pgme/core/services/dashboard_service.dart';
 import 'package:pgme/core/services/session_access_service.dart';
 import 'package:pgme/core/widgets/gateway_widget.dart';
@@ -17,8 +18,18 @@ import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/services/zoom_service.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/utils/web_store_launcher.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
-import 'package:pgme/core/widgets/live_label.dart';
+import 'package:pgme/core/utils/display_format.dart';
+import 'package:pgme/core/widgets/skeletons.dart';
+import 'package:pgme/core/widgets/state_views.dart';
+import 'package:pgme/core/widgets/screen_title_bar.dart';
+import 'package:pgme/features/sessions/server_clock.dart';
+import 'package:pgme/features/sessions/session_cta.dart';
+import 'package:pgme/features/sessions/session_schedule.dart';
+import 'package:pgme/features/sessions/widgets/payment_back_guard.dart';
+import 'package:pgme/features/sessions/widgets/session_timing_widgets.dart';
+import 'package:pgme/features/sessions/widgets/subscription_required_sheet.dart';
 
 class SessionDetailsScreen extends StatefulWidget {
   final String sessionId;
@@ -52,37 +63,86 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
 
   // Upcoming sessions
   List<LiveSessionModel> _upcomingSessions = [];
+  DateTime? _upcomingFetchedAt;
 
-  // Countdown timer for join button
-  Timer? _countdownTimer;
-  bool _canJoinNow = false;
+  // What the session is doing now (one state function for every screen; see
+  // session_schedule.dart), re-worked out on a timer at each boundary.
+  Timer? _tickTimer;
+  SessionTiming? _timing;
+  DateTime? _fetchedAt;
+  String? _lastServerCheckKey;
+  DateTime? _lastServerCheckAt;
+  bool _quietRefreshing = false;
+
+  // ?join=1 ("Click here to join" on Home) or ?register=1 ("Click here to
+  // register"): acted on once access and registration are known, at most
+  // once (see decideOpenStep).
+  AutoJoinGate? _autoJoin;
+  SessionOpenIntent _openIntent = SessionOpenIntent.none;
+  bool _accessResolved = false;
+  bool _enrollmentResolved = false;
+
+  // One join flow at a time (a double tap used to start two).
+  bool _launchInFlight = false;
+
+  // Back is held while a payment runs (see PaymentBackGuard); the question
+  // can be closed when the payment moves on.
+  final GlobalKey<PaymentBackGuardState> _paymentGuard = GlobalKey<PaymentBackGuardState>();
+  bool _confirmingPayment = false;
+
+  // The app-wide messenger, kept so a payment confirmed after the student
+  // left this page still tells them how it ended.
+  ScaffoldMessengerState? _messenger;
 
   @override
   void initState() {
     super.initState();
-    if (Platform.isIOS) {
-      WidgetsBinding.instance.addObserver(this);
-    }
+    ServerClock.attach(ApiService().dio);
+    WidgetsBinding.instance.addObserver(this);
     _loadSessionDetails();
   }
 
   @override
-  void dispose() {
-    _countdownTimer?.cancel();
-    if (Platform.isIOS) {
-      WidgetsBinding.instance.removeObserver(this);
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _messenger = ScaffoldMessenger.maybeOf(context);
+    if (_autoJoin != null) return;
+    // Read inside the screen, not the router: /session/<id>?join=1 or
+    // ?register=1.
+    var intent = SessionOpenIntent.none;
+    Object? route;
+    try {
+      intent = openIntentOf(GoRouterState.of(context).uri.queryParameters);
+      route = ModalRoute.of(context);
+    } catch (_) {
+      // Not opened through the router (a test, a plain push): no auto-join.
     }
+    _openIntent = intent;
+    _autoJoin = AutoJoinGate(requested: intent != SessionOpenIntent.none, route: route);
+  }
+
+  @override
+  void dispose() {
+    _tickTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
+    if (state != AppLifecycleState.resumed) return;
     // iOS only: refresh access/enrollment when returning from Safari purchase
-    if (state == AppLifecycleState.resumed &&
-        WebStoreLauncher.awaitingExternalPurchase) {
+    if (WebStoreLauncher.awaitingExternalPurchase) {
       WebStoreLauncher.clearAwaitingPurchase();
       _refreshAfterExternalPurchase();
+    }
+    // Back from the background or the meeting: the class may have started,
+    // ended or moved on. Never re-joins (the ?join=1 gate fired already).
+    _tick();
+    final fetchedAt = _fetchedAt;
+    if (fetchedAt == null || ServerClock.now().difference(fetchedAt) > const Duration(seconds: 30)) {
+      _refreshQuietly();
     }
   }
 
@@ -94,33 +154,162 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
     ]);
   }
 
-  void _startCountdown() {
-    _updateCanJoin();
-    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (mounted) _updateCanJoin();
-    });
+  /// Works out the session's state again and, if anything on screen changed,
+  /// rebuilds. At a boundary only the server can settle (a class should be
+  /// live now, has ended, or may be running over) it fetches the session
+  /// again, once per boundary.
+  void _tick() {
+    _tickTimer?.cancel();
+    final session = _session;
+    if (!mounted || session == null) return;
+    final next = sessionTiming(session, fetchedAt: _fetchedAt);
+    if (next.signature != _timing?.signature) {
+      setState(() => _timing = next);
+    } else {
+      _timing = next;
+    }
+    if (next.needsServerCheck && next.serverCheckKey != _lastServerCheckKey) {
+      final last = _lastServerCheckAt;
+      if (last == null || DateTime.now().difference(last) > const Duration(seconds: 15)) {
+        _lastServerCheckKey = next.serverCheckKey;
+        _refreshQuietly();
+      }
+    }
+    _tickTimer = Timer(timingTickDelay(next), _tick);
   }
 
-  void _updateCanJoin() {
-    if (_session == null) return;
-    final now = DateTime.now();
+  /// Fetches the session again without any placeholder or error message
+  /// (a boundary passed, or the app came back). Old details stay on failure.
+  Future<void> _refreshQuietly() async {
+    if (_quietRefreshing || _session == null) return;
+    _quietRefreshing = true;
+    _lastServerCheckAt = DateTime.now();
     try {
-      final startTime = DateTime.parse(_session!.scheduledStartTime).toLocal();
-      final diff = startTime.difference(now);
+      final session = await _dashboardService.getSessionDetails(widget.sessionId);
+      if (!mounted) return;
       setState(() {
-        _canJoinNow = _session!.status == 'live' ||
-            (diff.inMinutes <= 10 && !diff.isNegative);
+        _session = session;
+        _fetchedAt = ServerClock.now();
       });
-    } catch (_) {}
+      _tick();
+    } catch (e) {
+      debugPrint('Quiet session refresh failed: $e');
+    } finally {
+      _quietRefreshing = false;
+    }
+  }
+
+  /// Where this student stands (the same rules as the buttons below; see
+  /// session_cta.dart).
+  SessionSeat get _seat {
+    final session = _session;
+    if (session == null) return SessionSeat.free;
+    return seatFor(session, access: _accessStatus, enrolled: _isEnrolled);
+  }
+
+  /// The student may join this session (enrolled in a free one, or has
+  /// access to a paid one): the join button shows. Time is separate.
+  bool get _accessGranted => _session != null && _seat == SessionSeat.ready;
+
+  /// ?join=1 / ?register=1: once the session, access and enrollment are
+  /// known, does what the Home button said, once:
+  /// * join now when the student may;
+  /// * free for them but not registered: register, then join at once
+  ///   (?join=1) or just register (?register=1);
+  /// * otherwise (pay, package, not open, over) say why. Never charges.
+  void _maybeAutoJoin() {
+    final gate = _autoJoin;
+    final session = _session;
+    if (gate == null || session == null || !mounted) return;
+    final timing = _timing ?? sessionTiming(session, fetchedAt: _fetchedAt);
+    final seat = _seat;
+    final plan = decideOpenStep(
+      intent: _openIntent,
+      joinOpen: timing.canJoin,
+      seat: seat,
+      registrationClosed: timing.isOver,
+    );
+    final step = gate.next(
+      ready: _accessResolved && _enrollmentResolved && !_isCheckingAccess,
+      // "Act now" for the gate: join, register then join, or register.
+      canJoinNow: plan != SessionOpenStep.explain,
+    );
+    if (step == AutoJoinStep.join) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        switch (plan) {
+          case SessionOpenStep.join:
+            _launchMeeting();
+          case SessionOpenStep.registerThenJoin:
+            _registerThenJoin();
+          case SessionOpenStep.register:
+            _enrollForFree();
+          case SessionOpenStep.explain:
+            break;
+        }
+      });
+    } else if (step == AutoJoinStep.explain) {
+      final reason = _openIntent == SessionOpenIntent.register
+          ? _registerReason(session, timing, seat)
+          : _joinReason(session, timing);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(reason)));
+      });
+    }
+  }
+
+  /// Why ?join=1 did not join.
+  String _joinReason(LiveSessionModel session, SessionTiming timing) {
+    if (_needsSubscription) return 'Only ${session.accessPackageNames} subscribers can join this class.';
+    if (!_accessGranted && !timing.isOver) {
+      return session.isFree
+          ? (Platform.isIOS ? 'Register for free below, then you can join.' : 'Enroll for free below, then you can join.')
+          : 'Get access below to join this class.';
+    }
+    return timing.joinReason;
+  }
+
+  /// Why ?register=1 did not register.
+  String _registerReason(LiveSessionModel session, SessionTiming timing, SessionSeat seat) {
+    if (timing.isOver) return timing.joinReason;
+    switch (seat) {
+      case SessionSeat.needsPackage:
+        return 'Only ${session.accessPackageNames} subscribers can register for this class.';
+      case SessionSeat.pay:
+        return 'Get access below to register for this class.';
+      case SessionSeat.ready:
+        final done = session.isFree ? "You're already registered." : 'You already have access.';
+        return '$done ${timing.joinReason}';
+      case SessionSeat.free:
+        return timing.joinReason;
+    }
   }
 
   bool get _isEnrolled => _enrollmentStatus?['is_enrolled'] == true;
   bool get _hasAccess => _accessStatus?.hasAccess ?? _session?.isFree ?? true;
 
+  /// Only package subscribers may join and this student is not one (and has
+  /// not paid for the session either).
+  bool get _needsSubscription =>
+      (_session?.needsSubscription ?? false) && !(_accessStatus?.hasAccess ?? false);
+
+  void _showSubscriptionSheet([SessionAccessException? refusal]) {
+    if (!mounted) return;
+    showSubscriptionRequiredSheet(
+      context,
+      packageNames: refusal?.packageNames ?? _session?.accessPackageNames ?? 'package',
+      packageId: refusal?.packageId ?? _session?.accessPackageId,
+    );
+  }
+
   Future<void> _loadSessionDetails() async {
+    // A pull-to-refresh keeps the session on screen; only the first load
+    // shows the placeholder.
+    final isRefresh = _session != null;
     try {
       setState(() {
-        _isLoading = true;
+        if (!isRefresh) _isLoading = true;
         _error = null;
       });
 
@@ -129,10 +318,11 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
       if (mounted) {
         setState(() {
           _session = session;
+          _fetchedAt = ServerClock.now();
           _isLoading = false;
         });
 
-        _startCountdown();
+        _tick();
 
         // Load additional data in parallel
         _checkAccessStatus();
@@ -140,26 +330,37 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
         _loadUpcomingSessions();
       }
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          _error = e.toString().replaceAll('Exception: ', '');
-          _isLoading = false;
-        });
+      if (!mounted) return;
+      if (isRefresh) {
+        // Old details stay; say why they did not update.
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(friendlyErrorMessage(e)),
+          action: SnackBarAction(label: 'Retry', onPressed: _loadSessionDetails),
+        ));
+        return;
       }
+      setState(() {
+        _error = friendlyErrorMessage(e);
+        _isLoading = false;
+      });
     }
   }
 
   Future<void> _checkAccessStatus() async {
     if (_session == null) return;
 
-    if (_session!.isFree) {
+    // A session with a package rule always asks the server (free for one
+    // student is not free for another).
+    if (_session!.isFree && !_session!.hasAccessRule) {
       setState(() {
         _accessStatus = SessionAccessStatus(
           hasAccess: true,
           isFree: true,
           price: 0,
         );
+        _accessResolved = true;
       });
+      _maybeAutoJoin();
       return;
     }
 
@@ -174,6 +375,9 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
       }
     } catch (e) {
       if (mounted) setState(() => _isCheckingAccess = false);
+    } finally {
+      _accessResolved = true;
+      _maybeAutoJoin();
     }
   }
 
@@ -184,6 +388,9 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
       if (mounted) setState(() => _enrollmentStatus = status);
     } catch (e) {
       debugPrint('Error checking enrollment: $e');
+    } finally {
+      _enrollmentResolved = true;
+      _maybeAutoJoin();
     }
   }
 
@@ -196,33 +403,96 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
         limit: 5,
       );
       final filtered = sessions.where((s) => s.sessionId != widget.sessionId).toList();
-      if (mounted) setState(() => _upcomingSessions = filtered);
+      if (mounted) {
+        setState(() {
+          _upcomingSessions = filtered;
+          _upcomingFetchedAt = ServerClock.now();
+        });
+      }
     } catch (e) {
       debugPrint('Error loading upcoming sessions: $e');
     }
   }
 
   Future<void> _enrollForFree() async {
-    if (_session == null) return;
+    final ok = await _enroll();
+    if (ok && mounted) {
+      showAppDialog(context, message: 'Successfully enrolled!', type: AppDialogType.success);
+    }
+  }
+
+  /// Registers the student (a free session, or one included with their
+  /// package). True once the server has them registered, also when they
+  /// already were (a stale answer, another device). Refusals are shown
+  /// here. One request at a time: a second tap waits for nothing.
+  Future<bool> _enroll() async {
+    if (_session == null || _isEnrolling) return false;
     setState(() => _isEnrolling = true);
     try {
       await _purchaseService.enrollInSession(widget.sessionId);
-      if (mounted) {
-        await Future.wait([
-          _checkEnrollmentStatus(),
-          _checkAccessStatus(),
-        ]);
-        showAppDialog(context, message: 'Successfully enrolled!', type: AppDialogType.success);
+      if (!mounted) return false;
+      // The server said yes: registered even if the status check below fails.
+      _enrollmentStatus = {...?_enrollmentStatus, 'is_enrolled': true};
+      await Future.wait([
+        _checkEnrollmentStatus(),
+        _checkAccessStatus(),
+      ]);
+      return mounted;
+    } on SessionAccessException catch (e) {
+      if (!mounted) return false;
+      if (e.subscriptionRequired) {
+        _showSubscriptionSheet(e);
+      } else {
+        _showError(e.message);
       }
+      return false;
     } catch (e) {
+      if (!mounted) return false;
+      // "Already enrolled" (409) or a lost answer: ask the server which.
+      await _checkEnrollmentStatus();
+      if (mounted && _isEnrolled) return true;
       if (mounted) _showError('Failed to enroll: $e');
+      return false;
     } finally {
       if (mounted) setState(() => _isEnrolling = false);
     }
   }
 
+  /// "Click here to join" for a student the class is free for but who has
+  /// not registered: registers, then joins at once (no second step).
+  Future<void> _registerThenJoin() async {
+    if (_launchInFlight || _isJoiningZoom) return;
+    final ok = await _enroll();
+    if (!ok || !mounted || _session == null) return;
+    final timing = sessionTiming(_session!, fetchedAt: _fetchedAt);
+    if (timing.canJoin) {
+      await _launchMeeting();
+    } else {
+      // Joining closed while registering (a class that just ended).
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text("You're registered. ${timing.joinReason}")));
+    }
+  }
+
+  bool _paymentFlowActive = false;
+
+  /// One payment flow at a time: a second tap while the billing details
+  /// load used to open a second address sheet.
   Future<void> _initiatePayment() async {
+    if (_paymentFlowActive) return;
+    _paymentFlowActive = true;
+    try {
+      await _runPaymentFlow();
+    } finally {
+      _paymentFlowActive = false;
+    }
+  }
+
+  Future<void> _runPaymentFlow() async {
     if (_session == null) return;
+    // Kept for the confirmation, which finishes even if the student leaves.
+    final sessionId = widget.sessionId;
+    final title = _session!.title;
 
     // iOS: redirect to web store to avoid Apple IAP requirement
     if (WebStoreLauncher.shouldUseWebStore) {
@@ -269,6 +539,8 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
 
       if (!mounted) return;
 
+      // The payment page opens on top: its own "Leave payment?" takes over.
+      _paymentGuard.currentState?.closeQuestion();
       final result = await Navigator.of(context, rootNavigator: true).push<GatewayResponse>(
         MaterialPageRoute(
           builder: (context) => GatewayWidget(
@@ -284,9 +556,13 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
         ),
       );
 
-      if (result != null && mounted) {
+      if (result != null) {
         if (result.isSuccess) {
-          await _handlePaymentSuccess(result);
+          // Confirmed even if this page has gone meanwhile (a link replaced
+          // the screens): a payment is never left unconfirmed.
+          await _handlePaymentSuccess(result, sessionId: sessionId, title: title);
+        } else if (!mounted) {
+          return;
         } else if (result.isFailed) {
           _showError('Payment failed: ${result.errorMessage ?? "Unknown error"}');
         } else if (result.isCancelled) {
@@ -300,15 +576,27 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
     }
   }
 
-  Future<void> _handlePaymentSuccess(GatewayResponse response) async {
+  Future<void> _handlePaymentSuccess(
+    GatewayResponse response, {
+    required String sessionId,
+    required String title,
+  }) async {
+    final messenger = _messenger;
+    if (mounted) setState(() => _confirmingPayment = true);
     try {
       final verification = await _purchaseService.confirmSession(
-        sessionId: widget.sessionId,
+        sessionId: sessionId,
         paymentSessionId: response.paymentSessionId!,
         paymentId: response.paymentId!,
         signature: response.signature,
       );
 
+      // The answer is in: an open "Leave payment?" gives way to it.
+      _paymentGuard.currentState?.closeQuestion();
+      if (!mounted) {
+        _tellAfterLeaving(messenger, confirmed: verification.success, title: title);
+        return;
+      }
       if (mounted) {
         if (verification.success) {
           await Future.wait([
@@ -321,8 +609,30 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
         }
       }
     } catch (e) {
-      if (mounted) _showError('Error verifying payment: $e');
+      _paymentGuard.currentState?.closeQuestion();
+      if (mounted) {
+        _showError('Error verifying payment: $e');
+      } else {
+        _tellAfterLeaving(messenger, confirmed: false, title: title);
+      }
+    } finally {
+      if (mounted) setState(() => _confirmingPayment = false);
     }
+  }
+
+  /// The student left during the confirmation ("Leave" on "Leave payment?"):
+  /// says how it ended on whatever screen they are on now.
+  static void _tellAfterLeaving(ScaffoldMessengerState? messenger, {required bool confirmed, required String title}) {
+    if (messenger == null || !messenger.mounted) return;
+    final String text;
+    if (confirmed) {
+      text = Platform.isIOS ? 'You now have access to $title.' : 'Payment confirmed. You now have access to $title.';
+    } else {
+      text = Platform.isIOS
+          ? 'We could not confirm your access to $title. Please contact support.'
+          : 'We could not confirm your payment for $title. Please contact support.';
+    }
+    messenger.showSnackBar(SnackBar(content: Text(text), duration: const Duration(seconds: 8)));
   }
 
   void _showError(String message) {
@@ -336,6 +646,16 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
   }
 
   Future<void> _launchMeeting() async {
+    if (_session == null || _launchInFlight || _isJoiningZoom) return;
+    setState(() => _launchInFlight = true);
+    try {
+      await _runLaunchMeeting();
+    } finally {
+      if (mounted) setState(() => _launchInFlight = false);
+    }
+  }
+
+  Future<void> _runLaunchMeeting() async {
     if (_session == null) return;
 
     // iOS: re-check access right before joining in case user purchased
@@ -347,6 +667,11 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
         _checkEnrollmentStatus(),
       ]);
       if (mounted) setState(() => _isJoiningZoom = false);
+    }
+
+    if (_needsSubscription) {
+      _showSubscriptionSheet();
+      return;
     }
 
     if (!_hasAccess && !_isEnrolled) {
@@ -369,14 +694,27 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
           );
         }
       }
+    } on SessionAccessException catch (e) {
+      if (!mounted) return;
+      if (e.subscriptionRequired) {
+        _showSubscriptionSheet(e);
+      } else {
+        _showError(e.message);
+      }
     } catch (e) {
       if (mounted) {
+        // The server refused the join (e.g. no class right now; its message
+        // names the next class) or could not be reached. Retry goes through
+        // the server again, never straight into the meeting.
         _showZoomErrorModal(
           ZoomJoinException(
             type: ZoomErrorType.unknown,
             message: 'Failed to join meeting: ${e.toString().replaceAll('Exception: ', '')}',
           ),
+          onRetry: _launchMeeting,
         );
+        // The server knows the class times better than this screen's copy.
+        _refreshQuietly();
       }
     }
   }
@@ -407,6 +745,10 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
         sessionId: widget.sessionId,
         displayName: 'PGME Student',
       );
+    } on ZoomServerRefusedException catch (e) {
+      // The server refused (class not open, no meeting, no access): say why.
+      // No SDK reset or retry; that crashed MobileRTC on iOS.
+      if (mounted) _showZoomErrorModal(e);
     } on ZoomJoinException catch (e) {
       // iOS: if first attempt fails, reset SDK and retry once
       if (Platform.isIOS && !isRetry) {
@@ -449,7 +791,7 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
     }
   }
 
-  void _showZoomErrorModal(ZoomJoinException error) {
+  void _showZoomErrorModal(ZoomJoinException error, {VoidCallback? onRetry}) {
     showDialog(
       context: context,
       barrierDismissible: true,
@@ -457,7 +799,7 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
         error: error,
         onRetry: () {
           Navigator.of(context).pop();
-          _joinZoomInApp();
+          (onRetry ?? _joinZoomInApp)();
         },
         onCancel: () {
           Navigator.of(context).pop();
@@ -479,67 +821,20 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
     }
   }
 
-  String _getStatusText() {
-    if (_session == null) return '';
-    switch (_session!.status.toLowerCase()) {
-      case 'live':
-        return 'LIVE NOW';
-      case 'scheduled':
-        return 'UPCOMING';
-      case 'completed':
-        return 'COMPLETED';
-      case 'cancelled':
-        return 'CANCELLED';
-      default:
-        return _session!.status.toUpperCase();
-    }
-  }
-
-  Color _getStatusColor(bool isDark) {
-    if (_session == null) return Colors.grey;
-    switch (_session!.status.toLowerCase()) {
-      case 'live':
-        return Colors.red;
-      case 'scheduled':
-        return isDark ? const Color(0xFF00BEFA) : const Color(0xFF2470E4);
-      case 'completed':
-        return Colors.green;
-      case 'cancelled':
-        return Colors.grey;
-      default:
-        return Colors.grey;
-    }
-  }
-
   String _formatPrice(num price) {
     if (Platform.isIOS) return '';
-    final priceInt = price.toInt();
-    return '₹${priceInt.toString().replaceAllMapped(RegExp(r'(\d{1,3})(?=(\d{3})+(?!\d))'), (m) => '${m[1]},')}';
+    return formatInr(price.toInt());
   }
 
-  String _formatSessionDate(String dateStr) {
-    try {
-      final dt = DateTime.parse(dateStr).toLocal();
-      final now = DateTime.now();
-      final hour = dt.hour > 12 ? dt.hour - 12 : (dt.hour == 0 ? 12 : dt.hour);
-      final minute = dt.minute.toString().padLeft(2, '0');
-      final period = dt.hour >= 12 ? 'PM' : 'AM';
-
-      if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
-        return 'Today at $hour:$minute $period';
-      }
-
-      final tomorrow = now.add(const Duration(days: 1));
-      if (dt.year == tomorrow.year && dt.month == tomorrow.month && dt.day == tomorrow.day) {
-        return 'Tomorrow at $hour:$minute $period';
-      }
-
-      const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-      return '${months[dt.month - 1]} ${dt.day} at $hour:$minute $period';
-    } catch (e) {
-      return 'Upcoming';
-    }
+  /// "[label] - <price>", or just [label] where no price is shown (iOS):
+  /// never a dangling " - ".
+  String _labelWithPrice(String label, num price) {
+    final text = _formatPrice(price);
+    return text.isEmpty ? label : '$label - $text';
   }
+
+  /// The session's state now (worked out on the spot before the first tick).
+  SessionTiming get _now => _timing ?? sessionTiming(_session!, fetchedAt: _fetchedAt);
 
   @override
   Widget build(BuildContext context) {
@@ -554,35 +849,58 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
     final iconColor = isDark ? const Color(0xFF00BEFA) : const Color(0xFF2470E4);
     final buttonColor = isDark ? const Color(0xFF0047CF) : const Color(0xFF0000D1);
 
-    return Scaffold(
+    // Back is held from Buy until the payment is confirmed or refused, like
+    // the other checkouts; pressing it asks "Leave payment?" instead.
+    return PaymentBackGuard(
+      key: _paymentGuard,
+      busy: _isPurchasing,
+      confirming: _confirmingPayment,
+      child: Scaffold(
         backgroundColor: backgroundColor,
         body: _isLoading
-            ? const Center(child: CircularProgressIndicator())
+            ? SkeletonDetail(header: _buildHeader(topPadding, textColor))
             : _error != null
-                ? _buildErrorState(textColor, iconColor)
+                ? Column(
+                    children: [
+                      _buildHeader(topPadding, textColor),
+                      Expanded(child: _buildErrorState(textColor, iconColor)),
+                    ],
+                  )
                 : _buildContent(
                     topPadding, isDark, backgroundColor, textColor,
                     secondaryTextColor, cardBgColor, surfaceColor, iconColor, buttonColor,
                   ),
+      ),
     );
   }
 
   Widget _buildErrorState(Color textColor, Color iconColor) {
-    return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(Icons.error_outline, size: 64, color: iconColor),
-          const SizedBox(height: 16),
-          Text(
-            _error ?? 'Failed to load session',
-            style: TextStyle(color: textColor, fontSize: 16),
-            textAlign: TextAlign.center,
-          ),
-          const SizedBox(height: 16),
-          ElevatedButton(onPressed: _loadSessionDetails, child: const Text('Retry')),
-        ],
-      ),
+    return AppErrorState(
+      message: _error ?? 'Failed to load session',
+      onRetry: _loadSessionDetails,
+      // Opened from a link to something gone or not visible: a way out.
+      secondaryLabel: 'Go back',
+      onSecondary: _goBack,
+    );
+  }
+
+  /// The on-screen back: the same as Android's Back, so it asks the payment
+  /// guard first (a plain `context.pop()` skipped it), then closes the page,
+  /// or goes Home when nothing is under it (as before).
+  void _goBack() => AppBack.back(context);
+
+  /// The title bar, shared by the loading, error and loaded states. The
+  /// arrow keeps its look and gets a 44 pt touch area and a "Back" label.
+  Widget _buildHeader(double topPadding, Color textColor) {
+    final isTablet = ResponsiveHelper.isTablet(context);
+    return ScreenTitleBar(
+      title: 'Session Details',
+      onBack: _goBack,
+      color: textColor,
+      topInset: topPadding,
+      horizontalPadding: isTablet ? ResponsiveHelper.horizontalPadding(context) : 16.0,
+      fontSize: isTablet ? 26 : 20,
+      arrowSize: isTablet ? 30 : 24,
     );
   }
 
@@ -607,42 +925,7 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               // Header
-              SizedBox(height: topPadding),
-              Padding(
-                padding: const EdgeInsets.only(top: 16),
-                child: Stack(
-                  children: [
-                    Positioned(
-                      left: hPadding,
-                      child: GestureDetector(
-                        onTap: () {
-                          if (context.canPop()) {
-                            context.pop();
-                          } else {
-                            context.go('/home');
-                          }
-                        },
-                        child: SizedBox(
-                          width: isTablet ? 30 : 24, height: isTablet ? 30 : 24,
-                          child: Icon(Icons.arrow_back, size: isTablet ? 30 : 24, color: textColor),
-                        ),
-                      ),
-                    ),
-                    Center(
-                      child: Text(
-                        'Session Details',
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontFamily: 'Poppins', fontWeight: FontWeight.w500,
-                          fontSize: isTablet ? 26 : 20, height: 1.0, letterSpacing: -0.5, color: textColor,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-
-              const SizedBox(height: 17),
+              _buildHeader(topPadding, textColor),
 
               // Session Info Box
               Padding(
@@ -717,11 +1000,15 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
                                     ),
                                   ),
                                   const SizedBox(width: 8),
-                                  Text(
-                                    _session!.facultyName!,
-                                    style: TextStyle(
-                                      fontFamily: 'Poppins', fontWeight: FontWeight.w400,
-                                      fontSize: isTablet ? 17 : 14, color: textColor,
+                                  Flexible(
+                                    child: Text(
+                                      _session!.facultyName!,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontFamily: 'Poppins', fontWeight: FontWeight.w400,
+                                        fontSize: isTablet ? 17 : 14, color: textColor,
+                                      ),
                                     ),
                                   ),
                                 ],
@@ -734,22 +1021,38 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
                               spacing: 12, runSpacing: 8,
                               alignment: WrapAlignment.center,
                               children: [
-                                if (_session?.status == 'live' || _session?.status == 'scheduled')
-                                  LiveLabel(
-                                    isLive: _session?.status == 'live',
+                                // LIVE (the beam) only while the server says
+                                // the class is live; otherwise what is true.
+                                if (_session != null)
+                                  SessionStatusBadge(
+                                    timing: _now,
+                                    uppercase: true,
                                     fontSize: isTablet ? 13 : 10,
                                     borderRadius: 41,
                                     padding: EdgeInsets.symmetric(
                                       horizontal: isTablet ? 16 : 12,
                                       vertical: 6,
                                     ),
-                                  )
-                                else
-                                  _buildBadge(_getStatusText(), _getStatusColor(isDark)),
-                                _buildBadge('${_session?.durationMinutes ?? 0} MINUTES', iconColor),
-                                if (!isFree)
+                                  ),
+                                if (_session?.isRepeating == true)
+                                  _buildBadge('WEEKLY', iconColor, icon: Icons.repeat),
+                                if (_session != null && _now.durationText.isNotEmpty)
                                   _buildBadge(
-                                    _hasAccess ? 'PURCHASED' : _formatPrice(price),
+                                    _session!.isRepeating
+                                        ? '${_now.durationText.toUpperCase()} A CLASS'
+                                        : _now.durationText.toUpperCase(),
+                                    iconColor,
+                                  ),
+                                if (_session?.includedForYou == true)
+                                  _buildBadge('INCLUDED', Colors.green, icon: Icons.workspace_premium_outlined)
+                                else if (_needsSubscription)
+                                  _buildBadge('SUBSCRIBERS ONLY', iconColor, icon: Icons.lock)
+                                else if (!isFree)
+                                  _buildBadge(
+                                    // iOS shows no prices: the badge still says why it is locked.
+                                    _hasAccess
+                                        ? 'PURCHASED'
+                                        : (_formatPrice(price).isEmpty ? 'PAID' : _formatPrice(price)),
                                     _hasAccess ? Colors.green : Colors.orange,
                                     icon: _hasAccess ? Icons.check_circle : Icons.lock,
                                   ),
@@ -876,79 +1179,56 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
   // SESSION SCHEDULE SECTION
   // ============================================================================
 
-  String _formatFullDateTime(String dateStr) {
-    try {
-      final dt = DateTime.parse(dateStr).toLocal();
-      final now = DateTime.now();
-      final hour = dt.hour > 12 ? dt.hour - 12 : (dt.hour == 0 ? 12 : dt.hour);
-      final minute = dt.minute.toString().padLeft(2, '0');
-      final period = dt.hour >= 12 ? 'PM' : 'AM';
-      const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-      String dayLabel;
-      if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
-        dayLabel = 'Today';
-      } else {
-        final tomorrow = now.add(const Duration(days: 1));
-        if (dt.year == tomorrow.year && dt.month == tomorrow.month && dt.day == tomorrow.day) {
-          dayLabel = 'Tomorrow';
-        } else {
-          dayLabel = '${months[dt.month - 1]} ${dt.day}, ${dt.year}';
-        }
-      }
-      return '$dayLabel at $hour:$minute $period';
-    } catch (e) {
-      return 'TBD';
-    }
-  }
-
-  String _formatTimeOnly(String dateStr) {
-    try {
-      final dt = DateTime.parse(dateStr).toLocal();
-      final hour = dt.hour > 12 ? dt.hour - 12 : (dt.hour == 0 ? 12 : dt.hour);
-      final minute = dt.minute.toString().padLeft(2, '0');
-      final period = dt.hour >= 12 ? 'PM' : 'AM';
-      return '$hour:$minute $period';
-    } catch (e) {
-      return '';
-    }
-  }
-
+  /// The schedule rows, in IST with "IST":
+  /// - a weekly session: the schedule ("Every Wednesday, 7:00 PM to 9:00 PM
+  ///   IST", with "May run until 10:00 PM IST" under it), the next class (or
+  ///   the class on now), "Class 3 of 9", the class length and the run;
+  /// - a programme entered as one long session (old data): its dates only;
+  /// - any other session: the date and time and the length, as before but
+  ///   in hours ("2 hours") instead of raw minutes.
   Widget _buildScheduleInfo(Color iconColor, Color textColor, Color secondaryTextColor) {
     if (_session == null) return const SizedBox.shrink();
+    final t = _now;
+    final rows = <Widget>[];
+    void row(IconData icon, String label, String? value, {String? secondary}) {
+      if (value == null || value.isEmpty) return;
+      if (rows.isNotEmpty) rows.add(const SizedBox(height: 12));
+      rows.add(_buildScheduleRow(icon, label, value, iconColor, textColor, secondaryTextColor, secondary: secondary));
+    }
 
-    return Column(
-      children: [
-        _buildScheduleRow(
-          Icons.calendar_today,
-          'Date & Time',
-          _formatFullDateTime(_session!.scheduledStartTime),
-          iconColor, textColor, secondaryTextColor,
-        ),
-        const SizedBox(height: 12),
-        _buildScheduleRow(
-          Icons.schedule,
-          'Duration',
-          '${_session!.durationMinutes} minutes (${_formatTimeOnly(_session!.scheduledStartTime)} - ${_formatTimeOnly(_session!.scheduledEndTime)})',
-          iconColor, textColor, secondaryTextColor,
-        ),
-        const SizedBox(height: 12),
-        _buildScheduleRow(
-          Icons.videocam,
-          'Platform',
-          _formatPlatformName(_session!.platform),
-          iconColor, textColor, secondaryTextColor,
-        ),
-      ],
-    );
+    if (_session!.isRepeating) {
+      row(Icons.repeat, 'Schedule', t.scheduleText ?? 'Weekly classes', secondary: t.overtimeText);
+      final classLabel = switch (t.phase) {
+        SessionPhase.live || SessionPhase.overtime => 'Class now',
+        SessionPhase.completed || SessionPhase.seriesCompleted || SessionPhase.cancelled => 'Last class',
+        _ => 'Next class',
+      };
+      row(Icons.event, classLabel, t.classTimeText ?? (t.phase == SessionPhase.betweenClasses ? 'To be confirmed' : null));
+      row(Icons.format_list_numbered, 'Class', t.classCountText);
+      row(Icons.schedule, 'Duration', t.durationText.isEmpty ? null : '${t.durationText} a class');
+      row(Icons.date_range, 'Runs', t.dateRangeText);
+    } else if (t.phase == SessionPhase.programme || t.dateRangeText != null) {
+      row(Icons.date_range, 'Dates', t.dateRangeText ?? 'To be confirmed');
+    } else {
+      final start = t.classStart;
+      final end = t.classEnd;
+      row(Icons.calendar_today, 'Date & Time', start != null ? istWhen(start, now: t.now) : 'TBD');
+      final window = start != null && end != null ? ' (${formatIstTime(start)} to ${istClock(end)})' : '';
+      row(Icons.schedule, 'Duration', t.durationText.isEmpty ? null : '${t.durationText}$window',
+          secondary: t.overtimeText);
+    }
+    row(Icons.videocam, 'Platform', _formatPlatformName(_session!.platform));
+
+    return Column(children: rows);
   }
 
   Widget _buildScheduleRow(
     IconData icon, String label, String value,
-    Color iconColor, Color textColor, Color secondaryTextColor,
+    Color iconColor, Color textColor, Color secondaryTextColor, {String? secondary}
   ) {
     final isTablet = ResponsiveHelper.isTablet(context);
     return Row(
+      crossAxisAlignment: secondary == null ? CrossAxisAlignment.center : CrossAxisAlignment.start,
       children: [
         Icon(icon, size: isTablet ? 26 : 20, color: iconColor),
         const SizedBox(width: 12),
@@ -971,6 +1251,16 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
                   fontSize: isTablet ? 17 : 14, color: textColor,
                 ),
               ),
+              if (secondary != null) ...[
+                const SizedBox(height: 2),
+                Text(
+                  secondary,
+                  style: TextStyle(
+                    fontFamily: 'Poppins', fontWeight: FontWeight.w400,
+                    fontSize: isTablet ? 15 : 12, color: secondaryTextColor,
+                  ),
+                ),
+              ],
             ],
           ),
         ),
@@ -993,7 +1283,9 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
     final hasUserAccess = _hasAccess;
 
     String sectionTitle;
-    if (isFree) {
+    if (_needsSubscription) {
+      sectionTitle = 'Who Can Join';
+    } else if (isFree) {
       sectionTitle = isUserEnrolled ? 'Session Access' : (Platform.isIOS ? 'Access' : 'Enroll');
     } else {
       sectionTitle = hasUserAccess ? 'Session Access' : (Platform.isIOS ? 'Access' : 'Get Access');
@@ -1045,6 +1337,11 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
     final isUserEnrolled = _isEnrolled;
     final hasUserAccess = _hasAccess;
 
+    // Case 0: only package subscribers can join, and this student is not one
+    if (_needsSubscription) {
+      return _buildSubscriptionRequiredContent(textColor, secondaryTextColor, iconColor, buttonColor);
+    }
+
     // Case 1: Free + Enrolled OR Paid + Purchased
     if ((isFree && isUserEnrolled) || (!isFree && hasUserAccess)) {
       return _buildAccessGrantedContent(isDark, textColor, secondaryTextColor, iconColor, buttonColor);
@@ -1064,7 +1361,11 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
     Color iconColor, Color buttonColor,
   ) {
     final isTablet = ResponsiveHelper.isTablet(context);
-    final bool isButtonEnabled = _canJoinNow;
+    final timing = _now;
+    // Join now when joining is open (10 minutes before the class until it
+    // closes, or whenever the server says so); otherwise disabled with why.
+    final bool isButtonEnabled = timing.canJoin;
+    final bool busy = _isJoiningZoom || _launchInFlight;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1092,10 +1393,18 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
                       ),
                     ),
                     const SizedBox(height: 2),
+                    if (_session?.includedForYou == true) ...[
+                      Text(
+                        'Included with your ${_session!.includedPackageName} subscription',
+                        style: TextStyle(
+                          fontFamily: 'Poppins', fontWeight: FontWeight.w500,
+                          fontSize: isTablet ? 15 : 12, color: Colors.green,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                    ],
                     Text(
-                      _canJoinNow
-                          ? 'Session is ready to join!'
-                          : 'You can join when the session starts',
+                      timing.joinReason,
                       style: TextStyle(
                         fontFamily: 'Poppins', fontWeight: FontWeight.w400,
                         fontSize: isTablet ? 15 : 12, color: secondaryTextColor,
@@ -1112,30 +1421,41 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
         _buildScheduleInfo(iconColor, textColor, secondaryTextColor),
         const SizedBox(height: 24),
 
-        GestureDetector(
-          onTap: (isButtonEnabled && !_isJoiningZoom) ? _launchMeeting : null,
-          child: Container(
-            width: double.infinity,
-            height: isTablet ? 60 : 48,
-            decoration: BoxDecoration(
-              color: _isJoiningZoom
-                  ? Colors.grey
-                  : (isButtonEnabled ? buttonColor : Colors.grey),
-              borderRadius: BorderRadius.circular(isTablet ? 28 : 22),
-            ),
-            child: Center(
-              child: _isJoiningZoom
-                  ? SizedBox(
-                      width: isTablet ? 30 : 24, height: isTablet ? 30 : 24,
-                      child: const CircularProgressIndicator(strokeWidth: 2, valueColor: AlwaysStoppedAnimation<Color>(Colors.white)),
-                    )
-                  : Text(
-                      _canJoinNow ? 'JOIN LIVE' : 'JOIN LIVE (Not Started Yet)',
-                      style: TextStyle(
-                        fontFamily: 'Poppins', fontWeight: FontWeight.w500,
-                        fontSize: isTablet ? 20 : 16, height: 1.11, letterSpacing: 0.09, color: Colors.white,
+        Semantics(
+          button: true,
+          enabled: isButtonEnabled && !busy,
+          label: busy ? 'Joining' : timing.joinLabel,
+          excludeSemantics: true,
+          child: GestureDetector(
+            onTap: (isButtonEnabled && !busy) ? _launchMeeting : null,
+            child: Container(
+              width: double.infinity,
+              height: isTablet ? 60 : 48,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              decoration: BoxDecoration(
+                color: busy
+                    ? Colors.grey
+                    : (isButtonEnabled ? buttonColor : Colors.grey),
+                borderRadius: BorderRadius.circular(isTablet ? 28 : 22),
+              ),
+              child: Center(
+                child: busy
+                    ? SizedBox(
+                        width: isTablet ? 30 : 24, height: isTablet ? 30 : 24,
+                        child: const CircularProgressIndicator(strokeWidth: 2, valueColor: AlwaysStoppedAnimation<Color>(Colors.white)),
+                      )
+                    : FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          timing.joinLabel,
+                          maxLines: 1,
+                          style: TextStyle(
+                            fontFamily: 'Poppins', fontWeight: FontWeight.w500,
+                            fontSize: isTablet ? 20 : 16, height: 1.11, letterSpacing: 0.09, color: Colors.white,
+                          ),
+                        ),
                       ),
-                    ),
+              ),
             ),
           ),
         ),
@@ -1143,10 +1463,25 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
     );
   }
 
+  /// The disabled enroll/buy button's text once the session is over.
+  Widget _closedLabel(bool isTablet) => FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Text(
+          _now.joinLabel.toUpperCase(),
+          maxLines: 1,
+          style: TextStyle(
+            fontFamily: 'Poppins', fontWeight: FontWeight.w500,
+            fontSize: isTablet ? 20 : 16, height: 1.11, letterSpacing: 0.09, color: Colors.white,
+          ),
+        ),
+      );
+
   Widget _buildFreeEnrollContent(
     bool isDark, Color textColor, Color secondaryTextColor, Color iconColor,
   ) {
     final isTablet = ResponsiveHelper.isTablet(context);
+    // Enrolling stays open until the last class ends.
+    final closed = _now.isOver;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1166,7 +1501,9 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'This session is free!',
+                      _session?.includedForYou == true
+                          ? 'Included with your ${_session!.includedPackageName} subscription'
+                          : 'This session is free!',
                       style: TextStyle(
                         fontFamily: 'Poppins', fontWeight: FontWeight.w600,
                         fontSize: isTablet ? 17 : 14, color: textColor,
@@ -1174,7 +1511,9 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      Platform.isIOS ? 'Register now to secure your spot' : 'Enroll now to secure your spot',
+                      closed
+                          ? _now.joinReason
+                          : (Platform.isIOS ? 'Register now to secure your spot' : 'Enroll now to secure your spot'),
                       style: TextStyle(
                         fontFamily: 'Poppins', fontWeight: FontWeight.w400,
                         fontSize: isTablet ? 15 : 12, color: secondaryTextColor,
@@ -1192,16 +1531,18 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
         const SizedBox(height: 24),
 
         GestureDetector(
-          onTap: _isEnrolling ? null : _enrollForFree,
+          onTap: (closed || _isEnrolling) ? null : _enrollForFree,
           child: Container(
             width: double.infinity,
             height: isTablet ? 60 : 48,
             decoration: BoxDecoration(
-              color: _isEnrolling ? Colors.grey : Colors.green,
+              color: (closed || _isEnrolling) ? Colors.grey : Colors.green,
               borderRadius: BorderRadius.circular(isTablet ? 28 : 22),
             ),
             child: Center(
-              child: _isEnrolling
+              child: closed
+                  ? _closedLabel(isTablet)
+                  : _isEnrolling
                   ? SizedBox(
                       width: isTablet ? 30 : 24, height: isTablet ? 30 : 24,
                       child: const CircularProgressIndicator(strokeWidth: 2, valueColor: AlwaysStoppedAnimation<Color>(Colors.white)),
@@ -1226,12 +1567,18 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
     final isTablet = ResponsiveHelper.isTablet(context);
     final price = _session?.price ?? 0;
     final compareAtPrice = _session?.compareAtPrice ?? _accessStatus?.compareAtPrice;
+    // Buying stays open until the last class ends; after that (or once
+    // cancelled) the button stays, disabled, and says why.
+    final closed = _now.isOver;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.end,
+        // iOS shows no prices: no empty price line above the text.
+        if (_formatPrice(price).isNotEmpty) ...[
+        Wrap(
+          crossAxisAlignment: WrapCrossAlignment.end,
+          spacing: 12,
           children: [
             Text(
               _formatPrice(price),
@@ -1241,7 +1588,6 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
               ),
             ),
             if (compareAtPrice != null && compareAtPrice > price) ...[
-              const SizedBox(width: 12),
               Padding(
                 padding: const EdgeInsets.only(bottom: 4),
                 child: Text(
@@ -1258,30 +1604,54 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
           ],
         ),
         const SizedBox(height: 8),
+        ],
 
         Text(
-          Platform.isIOS ? 'Access this live session' : 'Get access to this live session',
+          closed ? _now.joinReason : (Platform.isIOS ? 'Access this live session' : 'Get access to this live session'),
           style: TextStyle(
             fontFamily: 'Poppins', fontWeight: FontWeight.w400,
             fontSize: isTablet ? 17 : 14, color: secondaryTextColor,
           ),
         ),
+        if (_session?.isFreeForSubscribers == true && _session?.includedForYou != true) ...[
+          const SizedBox(height: 8),
+          GestureDetector(
+            onTap: () => openAccessPackage(context, _session?.accessPackageId),
+            child: Row(
+              children: [
+                const Icon(Icons.workspace_premium_outlined, color: Colors.green, size: 18),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'Free for ${_session!.accessPackageNames} subscribers',
+                    style: TextStyle(
+                      fontFamily: 'Poppins', fontWeight: FontWeight.w500,
+                      fontSize: isTablet ? 15 : 13, color: Colors.green,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 16),
 
         _buildScheduleInfo(iconColor, textColor, secondaryTextColor),
         const SizedBox(height: 24),
 
         GestureDetector(
-          onTap: (_isPurchasing || _isCheckingAccess) ? null : _initiatePayment,
+          onTap: (closed || _isPurchasing || _isCheckingAccess) ? null : _initiatePayment,
           child: Container(
             width: double.infinity,
             height: isTablet ? 60 : 48,
             decoration: BoxDecoration(
-              color: (_isPurchasing || _isCheckingAccess) ? Colors.grey : Colors.orange,
+              color: (closed || _isPurchasing || _isCheckingAccess) ? Colors.grey : Colors.orange,
               borderRadius: BorderRadius.circular(isTablet ? 28 : 22),
             ),
             child: Center(
-              child: (_isPurchasing || _isCheckingAccess)
+              child: closed
+                  ? _closedLabel(isTablet)
+                  : (_isPurchasing || _isCheckingAccess)
                   ? SizedBox(
                       width: isTablet ? 30 : 24, height: isTablet ? 30 : 24,
                       child: const CircularProgressIndicator(strokeWidth: 2, valueColor: AlwaysStoppedAnimation<Color>(Colors.white)),
@@ -1294,17 +1664,97 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
                           color: Colors.white, size: 20,
                         ),
                         const SizedBox(width: 8),
-                        Text(
-                          WebStoreLauncher.shouldUseWebStore
-                              ? 'GET ACCESS - ${_formatPrice(price)}'
-                              : (Platform.isIOS ? 'LEARN MORE' : 'BUY NOW - ${_formatPrice(price)}'),
-                          style: TextStyle(
-                            fontFamily: 'Poppins', fontWeight: FontWeight.w500,
-                            fontSize: isTablet ? 20 : 16, height: 1.11, letterSpacing: 0.09, color: Colors.white,
+                        Flexible(
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              WebStoreLauncher.shouldUseWebStore
+                                  ? _labelWithPrice('GET ACCESS', price)
+                                  : (Platform.isIOS ? 'LEARN MORE' : _labelWithPrice('BUY NOW', price)),
+                              maxLines: 1,
+                              style: TextStyle(
+                                fontFamily: 'Poppins', fontWeight: FontWeight.w500,
+                                fontSize: isTablet ? 20 : 16, height: 1.11, letterSpacing: 0.09, color: Colors.white,
+                              ),
+                            ),
                           ),
                         ),
                       ],
                     ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Only package subscribers can join: names the package and opens it.
+  Widget _buildSubscriptionRequiredContent(
+    Color textColor, Color secondaryTextColor, Color iconColor, Color buttonColor,
+  ) {
+    final isTablet = ResponsiveHelper.isTablet(context);
+    final names = _session?.accessPackageNames ?? 'package';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: iconColor.withValues(alpha: 0.1),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: iconColor.withValues(alpha: 0.3)),
+          ),
+          child: Row(
+            children: [
+              Icon(Icons.workspace_premium_outlined, color: iconColor, size: isTablet ? 30 : 24),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'For $names subscribers',
+                      style: TextStyle(
+                        fontFamily: 'Poppins', fontWeight: FontWeight.w600,
+                        fontSize: isTablet ? 17 : 14, color: textColor,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Only subscribers of $names can register and join',
+                      style: TextStyle(
+                        fontFamily: 'Poppins', fontWeight: FontWeight.w400,
+                        fontSize: isTablet ? 15 : 12, color: secondaryTextColor,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+
+        _buildScheduleInfo(iconColor, textColor, secondaryTextColor),
+        const SizedBox(height: 24),
+
+        GestureDetector(
+          onTap: () => openAccessPackage(context, _session?.accessPackageId),
+          child: Container(
+            width: double.infinity,
+            height: isTablet ? 60 : 48,
+            decoration: BoxDecoration(
+              color: buttonColor,
+              borderRadius: BorderRadius.circular(isTablet ? 28 : 22),
+            ),
+            child: Center(
+              child: Text(
+                'VIEW PACKAGE',
+                style: TextStyle(
+                  fontFamily: 'Poppins', fontWeight: FontWeight.w500,
+                  fontSize: isTablet ? 20 : 16, height: 1.11, letterSpacing: 0.09, color: Colors.white,
+                ),
+              ),
             ),
           ),
         ),
@@ -1358,6 +1808,7 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
                     const SizedBox(height: 4),
                     Text(
                       session.facultyName!,
+                      maxLines: 1, overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontFamily: 'Poppins', fontWeight: FontWeight.w400,
                         fontSize: isTablet ? 15 : 12, color: secondaryTextColor,
@@ -1365,11 +1816,18 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
                     ),
                   ],
                   const SizedBox(height: 2),
-                  Text(
-                    _formatSessionDate(session.scheduledStartTime),
-                    style: TextStyle(
-                      fontFamily: 'Poppins', fontWeight: FontWeight.w400,
-                      fontSize: isTablet ? 14 : 11, color: iconColor,
+                  SessionTimingBuilder(
+                    session: session,
+                    fetchedAt: _upcomingFetchedAt,
+                    builder: (context, timing) => Text(
+                      timing.cardLine,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: 'Poppins', fontWeight: FontWeight.w400,
+                        fontSize: isTablet ? 14 : 11,
+                        color: timing.showsLiveBeam ? const Color(0xFFE53935) : iconColor,
+                      ),
                     ),
                   ),
                 ],
@@ -1594,7 +2052,7 @@ class _ZoomErrorDialog extends StatelessWidget {
                 fontFamily: 'Poppins',
                 fontSize: isTablet ? 26 : 20,
                 fontWeight: FontWeight.w600,
-                color: isDark ? Colors.white : AppColors.darkTextPrimary,
+                color: isDark ? Colors.white : AppColors.textPrimary,
               ),
               textAlign: TextAlign.center,
             ),

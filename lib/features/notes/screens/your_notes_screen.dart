@@ -19,6 +19,9 @@ import 'package:pgme/core/services/pdf_cache_service.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
 import 'package:pgme/features/home/providers/dashboard_provider.dart';
+import 'package:pgme/core/widgets/skeletons.dart';
+import 'package:pgme/core/widgets/state_views.dart';
+import 'package:pgme/core/widgets/tappable.dart';
 
 class YourNotesScreen extends StatefulWidget {
   const YourNotesScreen({super.key});
@@ -86,9 +89,12 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
     }
   }
 
-  Future<void> _loadLibrary() async {
+  /// [refresh] is a pull to refresh: the notes stay on screen while it runs,
+  /// and stay there with a message if it fails.
+  Future<void> _loadLibrary({bool refresh = false}) async {
+    final keepContent = refresh && _libraryItems.isNotEmpty;
     setState(() {
-      _isLoading = true;
+      if (!keepContent) _isLoading = true;
       _error = null;
     });
 
@@ -109,12 +115,18 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
         _checkDownloadedDocs();
       }
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          _error = e.toString();
-          _isLoading = false;
-        });
+      if (!mounted) return;
+      if (keepContent) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(friendlyErrorMessage(e)),
+          action: SnackBarAction(label: 'Retry', onPressed: () => _loadLibrary(refresh: true)),
+        ));
+        return;
       }
+      setState(() {
+        _error = e.toString();
+        _isLoading = false;
+      });
     }
   }
 
@@ -386,11 +398,13 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
                 ),
                 const Spacer(),
                 // Refresh button
-                GestureDetector(
+                Tappable(
                   onTap: () {
                     _loadLibrary();
                     _loadPurchasedEbooks();
                   },
+                  semanticLabel: 'Refresh notes',
+                  excludeChildSemantics: true,
                   child: SizedBox(
                     width: isTablet ? 30 * scale : 24,
                     height: isTablet ? 30 * scale : 24,
@@ -474,7 +488,7 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
             padding: EdgeInsets.only(left: isTablet ? hPadding : 17),
             child: Row(
               children: [
-                GestureDetector(
+                Tappable(
                   onTap: () {
                     setState(() {
                       _showBookmarkedOnly = false;
@@ -503,7 +517,7 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
                   ),
                 ),
                 SizedBox(width: isTablet ? 13 : 10),
-                GestureDetector(
+                Tappable(
                   onTap: () {
                     setState(() {
                       _showBookmarkedOnly = true;
@@ -570,25 +584,35 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
                     bottomInset: landscapeBottomInset,
                   )
                 : _isLoading
-                    ? Center(
-                        child: CircularProgressIndicator(color: iconColor),
+                    // Cards in the list's shape while the notes load.
+                    ? SkeletonRowList(
+                        itemCount: 4,
+                        rowHeight: isTablet ? 150 : 120,
+                        radius: isTablet ? 22 : 20,
+                        padding: EdgeInsets.fromLTRB(isTablet ? hPadding : 15, 0, isTablet ? hPadding : 15, 16),
                       )
                     : _error != null
-                    ? _buildErrorState(
-                        isTablet: isTablet,
-                        scale: scale,
-                        textColor: textColor,
-                        secondaryTextColor: secondaryTextColor,
-                        iconColor: iconColor,
+                    // These scroll on a small phone with large text instead
+                    // of overflowing the space under the filters.
+                    ? AppErrorState(
+                        title: 'Failed to load notes',
+                        message: friendlyErrorMessage(_error),
+                        onRetry: _loadLibrary,
                       )
                     : _filteredItems.isEmpty
-                        ? _buildEmptyState(
-                            isTablet: isTablet,
-                            textColor: textColor,
-                            secondaryTextColor: secondaryTextColor,
+                        ? RefreshIndicator(
+                            onRefresh: () => _loadLibrary(refresh: true),
+                            child: AppEmptyState(
+                              icon: Icons.menu_book_outlined,
+                              title: _showBookmarkedOnly
+                                  ? 'No bookmarked notes yet'
+                                  : 'No notes in your library',
+                              message: 'Add notes to your library from series',
+                              scrollable: true,
+                            ),
                           )
                         : RefreshIndicator(
-                            onRefresh: _loadLibrary,
+                            onRefresh: () => _loadLibrary(refresh: true),
                             child: isTablet
                               ? GridView.builder(
                                   physics: const AlwaysScrollableScrollPhysics(parent: ClampingScrollPhysics()),
@@ -699,7 +723,10 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
         onTap: () => context.push('/ebook-store'),
         child: Container(
           width: double.infinity,
-          height: compact ? null : ResponsiveHelper.orderBookCardHeight(context),
+          // At least the designed height; grows for large system text.
+          constraints: compact
+              ? null
+              : BoxConstraints(minHeight: ResponsiveHelper.orderBookCardHeight(context)),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(isTablet ? 24 : 14),
             gradient: LinearGradient(
@@ -798,7 +825,7 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
           ),
           SizedBox(height: isTablet ? 10 : 8),
           Text(
-            _error!.replaceAll('Exception: ', ''),
+            friendlyErrorMessage(_error),
             style: TextStyle(
               fontFamily: 'Poppins',
               fontSize: isTablet ? 15 * scale : 12,
@@ -974,7 +1001,7 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
 
     // Pull-to-refresh only on the list state, exactly as in portrait.
     return showList
-        ? RefreshIndicator(onRefresh: _loadLibrary, child: scrollView)
+        ? RefreshIndicator(onRefresh: () => _loadLibrary(refresh: true), child: scrollView)
         : scrollView;
   }
 

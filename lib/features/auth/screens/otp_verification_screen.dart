@@ -2,10 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 import 'package:pgme/core/theme/app_theme.dart';
+import 'package:pgme/core/models/device_limit.dart';
+import 'package:pgme/core/widgets/session_ended_overlay.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
 import 'package:pgme/core/widgets/otp_input.dart';
 import 'package:pgme/features/auth/providers/auth_provider.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
+import 'package:pgme/core/widgets/tappable.dart';
 
 class OTPVerificationScreen extends StatefulWidget {
   const OTPVerificationScreen({super.key});
@@ -43,6 +46,7 @@ class _OTPVerificationScreenState extends State<OTPVerificationScreen> {
         debugPrint('hasMultipleSessions: ${provider.hasMultipleSessions}');
         debugPrint('onboardingCompleted: ${provider.onboardingCompleted}');
 
+        _noteSignedOutDevices(provider);
         if (!provider.onboardingCompleted) {
           debugPrint('Navigating to: /data-collection');
           context.go('/data-collection');
@@ -54,6 +58,9 @@ class _OTPVerificationScreenState extends State<OTPVerificationScreen> {
           context.go('/home');
         }
       }
+    } on DeviceLimitException {
+      // The account is at its device limit: pick a device to sign out there.
+      if (mounted) context.go('/device-limit');
     } catch (e) {
       if (mounted) {
         showAppDialog(context, message: e.toString().replaceAll('Exception: ', ''));
@@ -63,6 +70,20 @@ class _OTPVerificationScreenState extends State<OTPVerificationScreen> {
         setState(() => _isLoading = false);
       }
     }
+  }
+
+  /// The server signed out older devices to make room (device limit set to
+  /// "sign out the oldest"): say which, once, without blocking.
+  void _noteSignedOutDevices(AuthProvider provider) {
+    final names = provider.signedOutDevices;
+    if (names.isEmpty) return;
+    provider.clearSignedOutDevices();
+    final list = names.length == 1 ? names.first : '${names.length} devices';
+    rootScaffoldMessengerKey.currentState?.showSnackBar(SnackBar(
+      content: Text('Signed out of $list. Your account can be used on a limited number of devices at a time.'),
+      behavior: SnackBarBehavior.floating,
+      duration: const Duration(seconds: 5),
+    ));
   }
 
   void _onOTPChanged(String otp) {
@@ -582,28 +603,12 @@ class _OTPVerificationScreenState extends State<OTPVerificationScreen> {
     );
   }
 
-  /// Back button widget
+  /// Back button widget: the app's shared back button, back to the phone
+  /// number screen. [size] keeps the height of the old round button so
+  /// nothing under it moves; white on the blue header, black on this
+  /// always-white screen.
   Widget _buildBackButton(double size, double iconSize, {bool onBlue = false}) {
-    return GestureDetector(
-      onTap: () => context.pop(),
-      child: Container(
-        width: size,
-        height: size,
-        decoration: BoxDecoration(
-          color: onBlue
-              ? Colors.white.withValues(alpha: 0.15)
-              : Colors.black.withValues(alpha: 0.08),
-          shape: BoxShape.circle,
-        ),
-        child: Center(
-          child: Icon(
-            Icons.arrow_back,
-            size: iconSize,
-            color: onBlue ? Colors.white : Colors.black,
-          ),
-        ),
-      ),
-    );
+    return AppBackButton(color: onBlue ? Colors.white : Colors.black, height: size);
   }
 
   /// Continue button widget
@@ -659,9 +664,12 @@ class _OTPVerificationScreenState extends State<OTPVerificationScreen> {
 
   /// Resend code row
   Widget _buildResendRow(double fontSize) {
+    // Wraps "Resend Code" onto its own line on a narrow phone with large
+    // text instead of running off the screen.
     return Center(
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
+      child: Wrap(
+        alignment: WrapAlignment.center,
+        crossAxisAlignment: WrapCrossAlignment.center,
         children: [
           Text(
             "Didn't receive code? ",

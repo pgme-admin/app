@@ -1,11 +1,54 @@
 import 'package:flutter/material.dart';
-import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
+import 'package:pgme/core/services/session_manager.dart';
 import 'package:pgme/features/auth/providers/auth_provider.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 
+/// Blocking "please sign in again" card shown by [SessionEndedOverlay].
+///
+/// The wording follows what the server can actually tell us. Backends from
+/// Phase 3 on send the cause (`details.reason`); without it a
+/// `SESSION_TERMINATED` only means "no active session for this device id",
+/// which covers being signed out from another device but also an app update
+/// that changed the device id. Only [SessionEndReason.deviceLimit] (the
+/// server says another device signed in at the device limit) may say "you
+/// signed in on another device".
 class SessionInvalidatedModal extends StatelessWidget {
-  const SessionInvalidatedModal({super.key});
+  final SessionEndReason reason;
+
+  /// Called after local sign-out; navigates to the login screen.
+  final VoidCallback onAcknowledged;
+
+  const SessionInvalidatedModal({
+    super.key,
+    required this.reason,
+    required this.onAcknowledged,
+  });
+
+  static String titleFor(SessionEndReason reason) => switch (reason) {
+        SessionEndReason.deviceSessionEnded => 'Please sign in again',
+        SessionEndReason.expired => 'Session expired',
+        SessionEndReason.signedOutByAdmin => 'Signed out by PGME support',
+        SessionEndReason.deviceLimit => 'Signed in on another device',
+        SessionEndReason.signedOutElsewhere => 'Signed out from another device',
+      };
+
+  static String messageFor(SessionEndReason reason) => switch (reason) {
+        SessionEndReason.deviceSessionEnded =>
+          'You have been signed out on this device. This can happen after an app update, '
+              'or if this device was signed out from another device. Sign in again to continue.',
+        SessionEndReason.expired =>
+          'Your session has expired. Please sign in again to continue.',
+        SessionEndReason.signedOutByAdmin =>
+          'PGME support signed this device out of your account. Sign in again to continue. '
+              'If you did not expect this, contact support.',
+        SessionEndReason.deviceLimit =>
+          'You signed in on another device, and your account can be used on a limited '
+              'number of devices at a time, so this device was signed out. Sign in again '
+              'to use it here.',
+        SessionEndReason.signedOutElsewhere =>
+          'This device was signed out from another of your devices. Sign in again to continue.',
+      };
 
   @override
   Widget build(BuildContext context) {
@@ -45,7 +88,7 @@ class SessionInvalidatedModal extends StatelessWidget {
 
                 // Title
                 Text(
-                  'Session Ended',
+                  titleFor(reason),
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontFamily: 'Poppins',
@@ -58,7 +101,7 @@ class SessionInvalidatedModal extends StatelessWidget {
 
                 // Message
                 Text(
-                  'Your account was logged in from another device. You have been logged out from this device.',
+                  messageFor(reason),
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontFamily: 'Poppins',
@@ -78,9 +121,7 @@ class SessionInvalidatedModal extends StatelessWidget {
                     onPressed: () async {
                       final authProvider = context.read<AuthProvider>();
                       await authProvider.handleSessionInvalidationLogout();
-                      if (context.mounted) {
-                        context.go('/login');
-                      }
+                      onAcknowledged();
                     },
                     style: ElevatedButton.styleFrom(
                       backgroundColor: const Color(0xFF0000D1),
@@ -90,7 +131,7 @@ class SessionInvalidatedModal extends StatelessWidget {
                       elevation: 0,
                     ),
                     child: Text(
-                      'Okay',
+                      'Sign in',
                       style: TextStyle(
                         fontFamily: 'Poppins',
                         fontSize: isTablet ? 18 : 16,

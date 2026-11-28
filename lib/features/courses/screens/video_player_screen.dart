@@ -4,7 +4,6 @@ import 'package:better_player_plus/better_player_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:pgme/core/utils/video_speed_store.dart';
-import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 import 'package:pgme/core/models/video_model.dart';
 import 'package:pgme/core/providers/mini_player_provider.dart';
@@ -12,6 +11,8 @@ import 'package:pgme/core/services/dashboard_service.dart';
 import 'package:pgme/core/services/download_service.dart';
 import 'package:pgme/core/services/enrolled_courses_service.dart';
 import 'package:pgme/core/services/offline_storage_service.dart';
+import 'package:pgme/core/models/offline_video_model.dart';
+import 'package:pgme/core/services/storage_service.dart';
 import 'package:pgme/core/services/video_review_service.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
@@ -19,15 +20,17 @@ import 'package:pgme/features/courses/providers/download_provider.dart';
 import 'package:pgme/features/courses/providers/enrolled_courses_provider.dart';
 import 'package:pgme/features/courses/widgets/star_rating_input.dart';
 import 'package:pgme/features/courses/widgets/document_picker_sheet.dart';
-// The split pane hosts the full pdfrx reader in `embedded` mode, so the pane has
-// the same annotation tools (highlight, underline, notes, undo, bookmarks) as
-// the full-screen reader. The lightweight read-only viewer remains available at:
+// The split pane hosts the full reader for the document's format in
+// `embedded` mode: the pdfrx reader for PDFs, the EPUB reader for EPUBs, so the
+// pane has the same annotation tools (highlight, underline, notes, undo,
+// bookmarks, search) as the full-screen reader. See split_document_reader.dart.
+// The lightweight read-only PDF viewer remains available at:
 //   import 'package:pgme/features/courses/widgets/inline_pdf_viewer_pdfrx.dart';
-import 'package:pgme/features/notes/screens/pdf_viewer_screen_pdfrx.dart'
-    as pdfrx_reader;
+import 'package:pgme/features/courses/widgets/split_document_reader.dart';
 import 'package:pgme/core/models/selectable_document.dart';
 import 'package:pgme/core/widgets/resizable_split_view.dart';
 import 'package:pgme/features/home/providers/dashboard_provider.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
 
 class VideoPlayerScreen extends StatefulWidget {
   final String videoId;
@@ -286,17 +289,47 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
         if (downloadedPath != null) {
           final offlineVideo = await OfflineStorageService().getOfflineVideo(widget.videoId);
           if (offlineVideo != null) {
-            debugPrint('VideoPlayer: using local file at $downloadedPath');
-            _videoUrl = downloadedPath;
-            _isLocalFile = true;
-            _videoTitle = offlineVideo.title;
-            _videoDurationSeconds = offlineVideo.durationSeconds;
-            // For local files: load progress from fast local sources only, skip network API
-            await _loadLocalProgress();
-            _initializePlayer();
-            return;
+            // A download is a copy of paid content: it plays only for the
+            // account that made it, and only while the server still says
+            // yes (checked every time when online; with no internet it
+            // plays for OfflinePlaybackPolicy.grace after the last check).
+            final offline = OfflinePlaybackPolicy.withoutServer(offlineVideo,
+                currentUserId: await StorageService().getUserId(),
+                now: DateTime.now());
+            if (_isDisposed || !mounted) return;
+            final downloads =
+                Provider.of<DownloadProvider>(context, listen: false);
+            if (offline == OfflinePlay.otherAccount) {
+              debugPrint('VideoPlayer: download belongs to another account, streaming instead');
+            } else {
+              VideoAccessResult? check;
+              if (offline == OfflinePlay.needsOnlineCheck) {
+                check = await downloads.confirmAccess(widget.videoId);
+                if (_isDisposed || !mounted) return;
+                if (!OfflinePlaybackPolicy.mayPlay(offline, check.result)) {
+                  setState(() {
+                    _error = _offlineRefusal(check!);
+                    _isLoading = false;
+                  });
+                  return;
+                }
+              }
+              debugPrint('VideoPlayer: using local file at $downloadedPath');
+              _videoUrl = downloadedPath;
+              _isLocalFile = true;
+              _videoTitle = offlineVideo.title;
+              _videoDurationSeconds = offlineVideo.durationSeconds;
+              // For local files: load progress from fast local sources only, skip network API
+              await _loadLocalProgress();
+              _initializePlayer();
+              // Within the offline allowance the file plays at once; the
+              // server is still asked, and a "no" stops it.
+              if (check == null) unawaited(_confirmLocalAccess(downloads));
+              return;
+            }
+          } else {
+            debugPrint('VideoPlayer: local file found but no metadata, streaming instead');
           }
-          debugPrint('VideoPlayer: local file found but no metadata, streaming instead');
         }
       } else {
         debugPrint('VideoPlayer: download in progress, streaming instead');
@@ -340,6 +373,44 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
         _isLoading = false;
       });
     }
+  }
+
+  /// Why a downloaded video may not play (shown in the player).
+  String _offlineRefusal(VideoAccessResult check) {
+    if (check.result == OfflineAccessCheck.denied) {
+      final message = check.message?.trim();
+      return message != null && message.isNotEmpty
+          ? 'This download cannot play. $message'
+          : 'This download cannot play: your access to this video has ended.';
+    }
+    return 'Connect to the internet to keep watching this download. '
+        'Downloads are checked every ${OfflinePlaybackPolicy.grace.inDays} '
+        'days to confirm your access is still active.';
+  }
+
+  /// Asks the server about a download that is already playing; on a "no"
+  /// (access expired, revoked, video removed) the player stops.
+  Future<void> _confirmLocalAccess(DownloadProvider downloads) async {
+    final check = await downloads.confirmAccess(widget.videoId);
+    if (check.result != OfflineAccessCheck.denied ||
+        _isDisposed ||
+        !mounted ||
+        !_isLocalFile) {
+      return;
+    }
+    debugPrint('VideoPlayer: access ended for downloaded video, stopping');
+    final controller = _playerController;
+    if (_isFullscreen) controller?.exitFullScreen();
+    _removeFullscreenOverlay();
+    _playerController = null;
+    controller?.removeEventsListener(_onPlayerEvent);
+    controller?.pause();
+    controller?.dispose(forceDispose: true);
+    setState(() {
+      _isPlayerInitialized = false;
+      _error = _offlineRefusal(check);
+      _isLoading = false;
+    });
   }
 
   Future<void> _loadExistingProgress() async {
@@ -957,16 +1028,8 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
     });
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) Navigator.of(context).pop();
+      if (mounted) AppBack.leave(context);
     });
-  }
-
-  Future<void> _stopAndGoBack() async {
-    _playerController?.pause();
-    await _saveProgressBeforeExit();
-    if (mounted) {
-      context.pop();
-    }
   }
 
   /// Awaitable save — called before navigation so data is persisted
@@ -1104,25 +1167,17 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
                       duration: const Duration(milliseconds: 300),
                       child: IgnorePointer(
                         ignoring: !_controlsVisible,
-                        child: Material(
-                          color: Colors.transparent,
-                          child: InkWell(
-                            onTap: () {
-                              _playerController?.exitFullScreen();
-                            },
-                            borderRadius: BorderRadius.circular(24),
-                            child: Container(
-                              padding: const EdgeInsets.all(8),
-                              decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.6),
-                                borderRadius: BorderRadius.circular(24),
-                              ),
-                              child: const Icon(
-                                Icons.arrow_back,
-                                color: Colors.white,
-                                size: 28,
-                              ),
-                            ),
+                        // The shared back button, white on a dark disc so
+                        // it reads over any frame; leaves full screen.
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.6),
+                            shape: BoxShape.circle,
+                          ),
+                          child: AppBackButton(
+                            color: Colors.white,
+                            boxSize: AppBackButton.minTouchTarget,
+                            onPressed: () => _playerController?.exitFullScreen(),
                           ),
                         ),
                       ),
@@ -1333,19 +1388,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
           // reader's toolbar and annotation bar. Without this, a video made
           // large in portrait kept the same ratio on rotation and squeezed
           // the reader to ~25% of the width, cutting off its buttons.
-          minSecondExtent: axis == Axis.horizontal ? 360 : 0,
+          // Under the video, an EPUB pane keeps room for its tools and text.
+          minSecondExtent: splitReaderMinExtent(_activeDocument!, axis),
           firstChild: _buildSplitPlayerArea(),
-          // Full pdfrx reader in embedded mode: highlight, underline, notes,
-          // undo, bookmarks and search all work inside the split pane.
-          // Keyed by document so switching documents rebuilds the reader.
-          secondChild: pdfrx_reader.PdfViewerScreen(
-            key: ValueKey('split-pdf-${_activeDocument!.id}'),
-            documentId: _activeDocument!.id,
-            source: _activeDocument!.source == DocumentSource.ebook
-                ? 'ebook'
-                : null,
-            title: _activeDocument!.title,
-            embedded: true,
+          // The full reader for the document's format in embedded mode (PDF:
+          // pdfrx, EPUB: the EPUB reader): highlight, underline, notes, undo,
+          // bookmarks and search all work inside the split pane. Keyed by
+          // format and document, so switching documents rebuilds the reader;
+          // closing the pane disposes it (and its web view or PDF).
+          secondChild: buildSplitDocumentReader(
+            _activeDocument!,
             onClose: _closeSplitView,
           ),
         );
@@ -1457,15 +1509,21 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
           return;
         }
 
-        // Save progress, then navigate back
+        // Save progress, then navigate back (Home when nothing is under the
+        // player)
         _playerController?.pause();
         await _saveProgressBeforeExit();
         if (mounted) {
-          Navigator.of(context).pop();
+          AppBack.leave(context);
         }
       },
       child: Scaffold(
         backgroundColor: Colors.black,
+        // An EPUB beside the video must not change size when a keyboard
+        // opens (it would re-lay out its pages): its note editor and search
+        // bar sit above the keyboard instead, as in the full-screen reader.
+        resizeToAvoidBottomInset:
+            !(_isSplitViewActive && (_activeDocument?.isEpub ?? false)),
         body: SafeArea(
           child: _isSplitViewActive && _activeDocument != null
               ? _buildSplitView()
@@ -1582,8 +1640,9 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     TextButton.icon(
-                      onPressed: _stopAndGoBack,
-                      icon: const Icon(Icons.arrow_back,
+                      // Through the PopScope below, like Android's Back.
+                      onPressed: () => AppBack.press(context),
+                      icon: const Icon(AppBackButton.glyph,
                           color: Colors.white70, size: 18),
                       label: const Text('Go Back',
                           style: TextStyle(color: Colors.white70)),
@@ -1938,13 +1997,11 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
             children: [
               Row(
                 children: [
-                  GestureDetector(
-                    onTap: _stopAndGoBack,
-                    child: const Padding(
-                      padding: EdgeInsets.only(right: 12),
-                      child: Icon(Icons.arrow_back,
-                          color: Colors.white, size: 24),
-                    ),
+                  const Padding(
+                    padding: EdgeInsets.only(right: 12),
+                    // Through the PopScope below, like Android's Back
+                    // (saves progress, then closes).
+                    child: AppBackButton(color: Colors.white),
                   ),
                   Expanded(
                     child: Text(

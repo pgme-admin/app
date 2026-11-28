@@ -361,8 +361,14 @@ class _MultipleLoginsScreenState extends State<MultipleLoginsScreen>
               ],
             ),
           ),
-          // Logout button - exit icon
-          GestureDetector(
+          // Logout button - exit icon (named for VoiceOver/TalkBack: it is the
+          // only way past this screen)
+          Semantics(
+            button: true,
+            enabled: !_isLoggingOut && sessionId != null,
+            label: 'Log out $deviceName',
+            excludeSemantics: true,
+            child: GestureDetector(
             onTap: _isLoggingOut || sessionId == null
                 ? null
                 : () => _logoutDevice(sessionId),
@@ -391,6 +397,7 @@ class _MultipleLoginsScreenState extends State<MultipleLoginsScreen>
               ),
             ),
           ),
+          ),
         ],
       ),
     );
@@ -406,13 +413,20 @@ class _MultipleLoginsScreenState extends State<MultipleLoginsScreen>
   }) {
     final canContinue = isEnabled && !_isLoading;
 
-    return GestureDetector(
+    // Continue only works once the other devices are logged out. Show that:
+    // a dimmed button (it used to look fully active and silently did nothing).
+    return Semantics(
+      button: true,
+      enabled: canContinue,
+      label: isEnabled ? 'Continue' : 'Continue, available after you log out the other device',
+      excludeSemantics: true,
+      child: GestureDetector(
       onTap: canContinue ? _continue : null,
       child: Container(
         width: btnWidth,
         height: btnHeight,
         decoration: BoxDecoration(
-          color: const Color(0xFF0000D1),
+          color: isEnabled ? const Color(0xFF0000D1) : const Color(0xFF0000D1).withValues(alpha: 0.35),
           borderRadius: BorderRadius.circular(btnRadius),
         ),
         child: Center(
@@ -437,6 +451,7 @@ class _MultipleLoginsScreenState extends State<MultipleLoginsScreen>
                   ),
                 ),
         ),
+      ),
       ),
     );
   }

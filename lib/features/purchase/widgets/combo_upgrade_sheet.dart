@@ -9,7 +9,8 @@ import 'package:pgme/core/services/user_service.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/widgets/address_bottom_sheet.dart';
-import 'package:pgme/core/widgets/gateway_widget.dart';
+import 'package:pgme/core/utils/purchase_display.dart';
+import 'package:pgme/features/purchase/widgets/checkout_payment_page.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
 
 /// Bottom sheet for a credited combo purchase — "complete your set".
@@ -90,13 +91,15 @@ class _ComboUpgradeSheetState extends State<_ComboUpgradeSheet> {
     }
   }
 
-  String _formatPrice(num price) {
-    return '\u{20B9}${price.toStringAsFixed(price.truncateToDouble() == price ? 0 : 2).replaceAllMapped(RegExp(r'(\d{1,3})(?=(\d{3})+(?!\d))'), (Match m) => '${m[1]},')}';
-  }
+  String _formatPrice(num price) => formatRupees(price);
 
   Future<void> _processUpgrade() async {
     final quote = _quote;
-    if (quote == null) return;
+    if (quote == null || _isProcessing) return;
+
+    // Busy from the first tap: a second tap while the profile loads must not
+    // open a second address sheet.
+    setState(() => _isProcessing = true);
 
     Address? savedAddress;
     try {
@@ -109,7 +112,10 @@ class _ComboUpgradeSheetState extends State<_ComboUpgradeSheet> {
     if (!mounted) return;
 
     final addressResult = await showAddressSheet(context, initialAddress: savedAddress);
-    if (addressResult == null || !mounted) return;
+    if (addressResult == null || !mounted) {
+      if (mounted) setState(() => _isProcessing = false);
+      return;
+    }
     final billingAddress = addressResult['billing']!;
 
     setState(() => _isProcessing = true);
@@ -137,15 +143,13 @@ class _ComboUpgradeSheetState extends State<_ComboUpgradeSheet> {
 
       if (!mounted) return;
 
-      final paymentResult = await Navigator.of(context, rootNavigator: true).push<GatewayResponse>(
-        MaterialPageRoute(
-          builder: (context) => GatewayWidget(
-            paymentSession: paymentSession,
-            onPaymentComplete: (response) {
-              Navigator.pop(context, response);
-            },
-          ),
-          fullscreenDialog: true,
+      final comboName = (quote['combo'] as Map<String, dynamic>?)?['name']?.toString();
+      final paymentResult = await openPaymentPage(
+        context,
+        session: paymentSession,
+        summary: CheckoutSummary(
+          title: comboName ?? 'Combo package',
+          detail: 'Combo upgrade, credit applied',
         ),
       );
 

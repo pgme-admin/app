@@ -6,7 +6,13 @@ class ApiConstants {
   static bool get _useAlias => Platform.isIOS;
   // Base URL
   // static const String baseUrl = 'http://192.168.29.105:5000/api/v1';
-  static const String baseUrl = 'https://d1po9pb0pflxq5.cloudfront.net/api/v1'; // PROD
+  // PROD by default. A local test run can point elsewhere without editing this
+  // file: flutter run --dart-define=PGME_API_BASE_URL=http://localhost:5055/api/v1
+  // Release builds pass no define, so they always use production.
+  static const String baseUrl = String.fromEnvironment(
+    'PGME_API_BASE_URL',
+    defaultValue: 'https://d1po9pb0pflxq5.cloudfront.net/api/v1', // PROD
+  );
   // static const String baseUrl = 'https://pgme-backend.onrender.com/api/v1';
   // static const String baseUrl = 'https://backend-tcrz.onrender.com/api/v1';
   // static const String baseUrl = 'https://d3tcp24p0qlkvg.cloudfront.net/api/v1'; // DEV
@@ -22,6 +28,7 @@ class ApiConstants {
   // Authentication Endpoints
   static const String verifyWidget = '/auth/verify-widget';
   static const String refreshToken = '/auth/refresh-token';
+  static const String resolveDeviceLimit = '/auth/device-limit/resolve';
   static const String logout = '/auth/logout';
   static const String activeSessions = '/auth/active-sessions';
   static String deviceSession(String sessionId) =>
@@ -179,6 +186,9 @@ class ApiConstants {
       '/users/document-highlights/$highlightId';
   static String documentHighlightNote(String highlightId) =>
       '/users/document-highlights/$highlightId/note';
+  /// Colour / style change in place (servers since 27 Nov 2026).
+  static String documentHighlightStyle(String highlightId) =>
+      '/users/document-highlights/$highlightId/style';
 
   // Document Bookmark Endpoints
   static const String documentBookmarks = '/users/document-bookmarks';
@@ -206,6 +216,7 @@ class ApiConstants {
   static const String searchBooks = '/books/search';
   static String bookDetails(String bookId) => '/books/$bookId';
   static String bookStock(String bookId) => '/books/$bookId/stock';
+  static String bookSample(String bookId) => '/books/$bookId/sample';
 
   // Book Request Endpoints
   static const String bookOrders = '/book-orders';

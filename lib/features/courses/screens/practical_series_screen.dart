@@ -2,20 +2,26 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
+import 'package:pgme/features/home/widgets/live_class_banner.dart' show SessionAccessChip;
 import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/services/dashboard_service.dart';
 import 'package:pgme/core/utils/web_store_launcher.dart';
+import 'package:pgme/core/utils/package_pricing.dart';
+import 'package:pgme/features/purchase/widgets/plan_picker.dart';
 import 'package:pgme/features/purchase/widgets/combo_offer_card.dart';
 import 'package:pgme/features/purchase/widgets/combo_upgrade_sheet.dart';
+import 'package:pgme/features/purchase/widgets/purchase_states.dart';
 import 'package:pgme/core/models/package_model.dart';
 import 'package:pgme/core/models/live_session_model.dart';
 import 'package:pgme/core/models/series_model.dart';
 import 'package:pgme/features/home/providers/dashboard_provider.dart';
 import 'package:pgme/core/widgets/shimmer_widgets.dart';
-import 'package:pgme/core/widgets/live_label.dart';
+import 'package:pgme/features/sessions/server_clock.dart';
+import 'package:pgme/features/sessions/widgets/session_timing_widgets.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:flutter_widget_from_html_core/flutter_widget_from_html_core.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
 
 class PracticalSeriesScreen extends StatefulWidget {
   final bool isSubscribed;
@@ -36,9 +42,19 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
   final DashboardService _dashboardService = DashboardService();
 
   List<LiveSessionModel> _liveSessions = [];
+  DateTime? _liveSessionsFetchedAt;
   List<PackageModel> _packages = [];
   List<SeriesModel> _series = [];
   PackageModel? _selectedPackage;
+
+  /// Plan picked in the enrollment popup (position in planOptions).
+  int _dialogPlanPosition = 0;
+
+  int? get _dialogTierIndex {
+    final options = _selectedPackage?.planOptions ?? const <PackageTier>[];
+    if (options.isEmpty) return null;
+    return options[_dialogPlanPosition.clamp(0, options.length - 1)].index;
+  }
   bool _isLoading = true;
   String? _error;
 
@@ -85,20 +101,32 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
           upcomingOnly: true,
           limit: 20,
         ),
+        // Always fresh: this runs on open and on pull-to-refresh, and
+        // ownership may have changed since (a purchase, a refund, a reset).
         _dashboardService.getPackages(
           subjectId: primarySubjectId,
           packageType: 'Practical',
+          forceRefresh: true,
         ),
       ]);
 
       final sessions = results[0] as List<LiveSessionModel>;
       final packages = results[1] as List<PackageModel>;
+      final selectedId = _selectedPackage?.packageId;
 
       setState(() {
         _liveSessions = sessions;
+        _liveSessionsFetchedAt = ServerClock.now();
         _packages = packages;
         _isLoading = false;
       });
+
+      // Pulling to refresh inside a package re-checks that package too, so
+      // its lock state follows a purchase or a reset straight away.
+      if (selectedId != null && mounted) {
+        final fresh = packages.where((p) => p.packageId == selectedId).firstOrNull;
+        if (fresh != null) await _selectPackage(fresh);
+      }
     } catch (e) {
       setState(() {
         _error = e.toString();
@@ -118,14 +146,14 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
       final result = await _dashboardService.getPackageSeries(package.packageId);
       setState(() {
         _series = result.series;
-        // Update purchase status from fresh backend check
-        if (result.isPurchased && !package.isPurchased) {
-          _selectedPackage = package.copyWith(isPurchased: true);
-        }
-        // Update revoked status from fresh backend check
-        if (result.accessRevoked != package.accessRevoked) {
-          _selectedPackage = (_selectedPackage ?? package).copyWith(accessRevoked: result.accessRevoked);
-        }
+        // Access from the fresh server check, both ways: a re-purchase shows
+        // as owned, and a refund or "reset to new buyer" shows as buyable.
+        _selectedPackage = package.copyWith(
+          isPurchased: result.isPurchased,
+          accessRevoked: result.accessRevoked,
+          previousAccessEnded: result.previousAccessEnded,
+          previousAccessEndedAt: result.previousAccessEndedAt,
+        );
         _isLoading = false;
       });
     } catch (e) {
@@ -155,6 +183,7 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
     final themeProvider = Provider.of<ThemeProvider>(context, listen: false);
     final isDark = themeProvider.isDarkMode;
 
+    _dialogPlanPosition = _selectedPackage?.initialPlanPosition() ?? 0;
     final shouldEnroll = await showDialog<bool>(
       context: context,
       barrierColor: Colors.black.withValues(alpha: 0.5),
@@ -162,10 +191,16 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
     );
 
     if (shouldEnroll == true && mounted && _selectedPackage != null) {
+      final tier = _dialogTierIndex;
       if (WebStoreLauncher.shouldUseWebStore) {
-        WebStoreLauncher.openProductPage(context, productType: 'packages', productId: _selectedPackage!.packageId);
+        WebStoreLauncher.openProductPage(
+          context,
+          productType: 'packages',
+          productId: _selectedPackage!.packageId,
+          tierIndex: tier,
+        );
       } else {
-        context.push('/package-access?packageId=${_selectedPackage!.packageId}&packageType=Practical');
+        context.push('/package-access?packageId=${_selectedPackage!.packageId}&packageType=Practical${tier != null ? '&tier=$tier' : ''}');
       }
     }
   }
@@ -179,9 +214,12 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
     final hPadding = isTablet ? ResponsiveHelper.horizontalPadding(context) : 16.0;
 
     final dashboardProvider = Provider.of<DashboardProvider>(context);
-    // Use selected package's purchase status when viewing a specific package,
+    // Use selected package's purchase status when viewing a specific package
+    // (fresh from the server, so a reset or a refund locks it at once),
     // otherwise fall back to type-level subscription check for the landing page
-    final isSubscribed = (_selectedPackage?.isPurchased ?? false) || dashboardProvider.hasPracticalSubscription || widget.isSubscribed;
+    final isSubscribed = _selectedPackage != null
+        ? _selectedPackage!.isPurchased
+        : (dashboardProvider.hasPracticalSubscription || widget.isSubscribed);
 
     final backgroundColor = isDark ? AppColors.darkBackground : Colors.white;
     final textColor = isDark ? AppColors.darkTextPrimary : const Color(0xFF000000);
@@ -205,22 +243,11 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
       title = 'Live Sessions';
     }
 
-    return BackButtonListener(
-      onBackButtonPressed: () async {
-        if (_contentMode != null) {
-          _goBackToPackageDetail();
-          return true;
-        } else if (_selectedPackage != null) {
-          _goBackToList();
-          return true;
-        }
-        // On landing page — navigate to home
-        if (mounted) {
-          context.go('/home');
-        }
-        return true;
-      },
-      child: PopScope(
+    // Android Back reaches the PopScope below through ShellBackHandler, also
+    // when this page is a tab with nothing under it. (A BackButtonListener
+    // here kept priority while a lecture or notes page was pushed on top and
+    // took Back away from that page.) The on-screen back runs the same steps.
+    return PopScope(
         canPop: false,
         onPopInvokedWithResult: (didPop, _) {
           if (didPop) return;
@@ -241,20 +268,11 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
               padding: EdgeInsets.only(top: topPadding + 12, left: hPadding, right: hPadding, bottom: 12),
               child: Row(
                 children: [
-                  GestureDetector(
-                    onTap: () {
-                      if (isOnLanding) {
-                        context.go('/home');
-                      } else if (_contentMode != null) {
-                        _goBackToPackageDetail();
-                      } else {
-                        _goBackToList();
-                      }
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.only(right: 12),
-                      child: Icon(Icons.arrow_back_rounded, size: isTablet ? 30 : 24, color: textColor),
-                    ),
+                  // Back: the PopScope above, one step back inside the
+                  // page, then Home (the same as Android's Back).
+                  Padding(
+                    padding: const EdgeInsets.only(right: 12),
+                    child: AppBackButton(color: textColor),
                   ),
                   Expanded(
                     child: Text(
@@ -280,28 +298,15 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
               ),
             ),
 
-            // Revoked banner
-            if (_selectedPackage?.accessRevoked == true)
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                color: const Color(0xFFE53935).withValues(alpha: 0.1),
-                child: Row(
-                  children: [
-                    const Icon(Icons.block, size: 18, color: Color(0xFFE53935)),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        'Your access to this package has been revoked. Contact support for assistance.',
-                        style: TextStyle(
-                          fontFamily: 'Poppins',
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500,
-                          color: isDark ? const Color(0xFFEF9A9A) : const Color(0xFFB71C1C),
-                        ),
-                      ),
-                    ),
-                  ],
+            // Earlier access that ended: one quiet line. The package is
+            // buyable again like any other; content stays locked.
+            if (_selectedPackage?.earlierAccessNote != null)
+              Padding(
+                padding: EdgeInsets.fromLTRB(hPadding, 0, hPadding, 8),
+                child: EarlierAccessNote(
+                  note: _selectedPackage!.earlierAccessNote!,
+                  isDark: isDark,
+                  isTablet: isTablet,
                 ),
               ),
 
@@ -326,7 +331,6 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
             ),
           ],
         ),
-      ),
       ),
     );
   }
@@ -1252,54 +1256,14 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
-                    children: [
-                      if (!Platform.isIOS) ...[
-                        if (pkg.isOnSale && pkg.salePrice != null) ...[
-                          Text(
-                            '₹${pkg.salePrice}',
-                            style: TextStyle(
-                              fontFamily: 'Poppins',
-                              fontWeight: FontWeight.w700,
-                              fontSize: isTablet ? 30 : 24,
-                              color: textColor,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            '₹${pkg.price}',
-                            style: TextStyle(
-                              fontFamily: 'Poppins',
-                              fontWeight: FontWeight.w400,
-                              fontSize: isTablet ? 18 : 16,
-                              decoration: TextDecoration.lineThrough,
-                              color: secondaryTextColor,
-                            ),
-                          ),
-                        ] else
-                          Text(
-                            '₹${pkg.price}',
-                            style: TextStyle(
-                              fontFamily: 'Poppins',
-                              fontWeight: FontWeight.w700,
-                              fontSize: isTablet ? 30 : 24,
-                              color: textColor,
-                            ),
-                          ),
-                      ],
-                      if (pkg.durationDays != null) ...[
-                        const SizedBox(width: 8),
-                        Text(
-                          '/ ${_formatDuration(pkg.durationDays!)}',
-                          style: TextStyle(
-                            fontFamily: 'Poppins',
-                            fontWeight: FontWeight.w400,
-                            fontSize: isTablet ? 14 : 12,
-                            color: secondaryTextColor,
-                          ),
-                        ),
-                      ],
-                    ],
+                  // Tier-aware: "From ₹X, 6 months or 12 months" for a
+                  // package with plans, never the package-level price.
+                  PlanPriceSummary(
+                    package: pkg,
+                    textColor: textColor,
+                    secondaryTextColor: secondaryTextColor,
+                    priceSize: isTablet ? 30 : 24,
+                    durationSize: isTablet ? 14 : 12,
                   ),
                   const SizedBox(height: 16),
                   SizedBox(
@@ -1648,53 +1612,17 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
               // Price + action row
               Row(
                 children: [
-                  if (!isPurchased && !Platform.isIOS) ...[
-                    if (package.isOnSale && package.salePrice != null) ...[
-                      Text(
-                        '₹${package.salePrice}',
-                        style: TextStyle(
-                          fontFamily: 'Poppins',
-                          fontWeight: FontWeight.w700,
-                          fontSize: isTablet ? 26 : 20,
-                          color: isDark ? Colors.white : const Color(0xFF000000),
-                        ),
+                  if (!isPurchased)
+                    Expanded(
+                      child: PlanPriceSummary(
+                        package: package,
+                        textColor: isDark ? Colors.white : const Color(0xFF000000),
+                        secondaryTextColor: (isDark ? Colors.white : const Color(0xFF000000)).withValues(alpha: 0.55),
+                        priceSize: isTablet ? 26 : 20,
+                        durationSize: isTablet ? 14 : 12,
                       ),
-                      const SizedBox(width: 8),
-                      Text(
-                        '₹${package.price}',
-                        style: TextStyle(
-                          fontFamily: 'Poppins',
-                          fontWeight: FontWeight.w400,
-                          fontSize: isTablet ? 15 : 13,
-                          decoration: TextDecoration.lineThrough,
-                          color: (isDark ? Colors.white : const Color(0xFF000000))
-                              .withValues(alpha: 0.4),
-                        ),
-                      ),
-                    ] else
-                      Text(
-                        '₹${package.price}',
-                        style: TextStyle(
-                          fontFamily: 'Poppins',
-                          fontWeight: FontWeight.w700,
-                          fontSize: isTablet ? 26 : 20,
-                          color: isDark ? Colors.white : const Color(0xFF000000),
-                        ),
-                      ),
-                    if (package.durationDays != null) ...[
-                      const SizedBox(width: 6),
-                      Text(
-                        '/ ${_formatDuration(package.durationDays!)}',
-                        style: TextStyle(
-                          fontFamily: 'Poppins',
-                          fontWeight: FontWeight.w400,
-                          fontSize: isTablet ? 14 : 12,
-                          color: (isDark ? Colors.white : const Color(0xFF000000))
-                              .withValues(alpha: 0.5),
-                        ),
-                      ),
-                    ],
-                  ],
+                    )
+                  else
                   const Spacer(),
                   Container(
                     padding: EdgeInsets.symmetric(horizontal: isTablet ? 20 : 16, vertical: isTablet ? 10 : 8),
@@ -1737,9 +1665,14 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
     required Color secondaryTextColor,
   }) {
     final isTablet = ResponsiveHelper.isTablet(context);
-    final isLive = session.status == 'live';
 
-    return GestureDetector(
+    // The shared session state (features/sessions/session_schedule.dart):
+    // the beam only while the server says live, IST times, a weekly
+    // session's schedule. Rebuilds itself at each class boundary.
+    return SessionTimingBuilder(
+      session: session,
+      fetchedAt: _liveSessionsFetchedAt,
+      builder: (context, timing) => GestureDetector(
       onTap: () => context.push('/session/${session.sessionId}'),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1788,12 +1721,18 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
                     Positioned(
                       top: isTablet ? 14 : 8,
                       left: isTablet ? 14 : 8,
-                      child: LiveLabel(
-                        isLive: isLive,
+                      child: SessionStatusBadge(
+                        timing: timing,
                         fontSize: isTablet ? 13 : 10,
                         borderRadius: isTablet ? 8 : 6,
                       ),
                     ),
+                    if (session.hasAccessRule)
+                      Positioned(
+                        top: isTablet ? 14 : 8,
+                        right: isTablet ? 14 : 8,
+                        child: SessionAccessChip(session: session, fontSize: isTablet ? 12 : 10, isTablet: isTablet),
+                      ),
                   ],
                 ),
               ),
@@ -1819,14 +1758,46 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  isLive ? 'Live Now' : _formatSessionDateTime(session.scheduledStartTime),
+                  timing.cardLine,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontFamily: 'Poppins',
-                    fontWeight: FontWeight.w400,
+                    fontWeight: timing.showsLiveBeam ? FontWeight.w600 : FontWeight.w400,
                     fontSize: isTablet ? 14 : 11,
-                    color: isDark ? Colors.white70 : const Color(0xFF666666),
+                    color: timing.showsLiveBeam
+                        ? const Color(0xFFE53935)
+                        : (isDark ? Colors.white70 : const Color(0xFF666666)),
                   ),
                 ),
+                // Weekly: "Every Wednesday, 7:00 PM to 9:00 PM IST", with the
+                // overtime note quietly under it.
+                if (timing.scheduleText != null) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    [timing.scheduleText!, if (timing.classCountText != null) timing.classCountText!].join(' · '),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontFamily: 'Poppins',
+                      fontWeight: FontWeight.w400,
+                      fontSize: isTablet ? 14 : 11,
+                      color: isDark ? Colors.white70 : const Color(0xFF666666),
+                    ),
+                  ),
+                  if (timing.overtimeText != null)
+                    Text(
+                      timing.overtimeText!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: 'Poppins',
+                        fontWeight: FontWeight.w400,
+                        fontSize: isTablet ? 13 : 10,
+                        color: isDark ? Colors.white54 : const Color(0xFF8A8A8A),
+                      ),
+                    ),
+                ],
                 SizedBox(height: isTablet ? 10 : 6),
                 Container(
                   padding: EdgeInsets.symmetric(
@@ -1852,6 +1823,7 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
           ),
         ],
       ),
+      ),
     );
   }
 
@@ -1876,8 +1848,6 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
     final iconColor = isDark ? const Color(0xFF00BEFA) : const Color(0xFF2470E4);
     final buttonColor = isDark ? const Color(0xFF0047CF) : const Color(0xFF0000D1);
 
-    final displayPrice = pkg.isOnSale && pkg.salePrice != null ? pkg.salePrice! : pkg.price;
-
     // Tablet-scaled dimensions
     final dialogWidth = isTablet ? 500.0 : 356.0;
     final dialogRadius = isTablet ? 28.0 : 20.8;
@@ -1895,9 +1865,7 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
     final featureTextSize = isTablet ? 16.0 : 13.0;
     final featureGap = isTablet ? 12.0 : 8.0;
     final featureIconGap = isTablet ? 12.0 : 8.0;
-    final priceSize = isTablet ? 30.0 : 24.0;
-    final durationSize = isTablet ? 15.0 : 12.0;
-    final btnHeight = isTablet ? 56.0 : 40.0;
+    final btnHeight = isTablet ? 56.0 : 48.0;
     final btnFontSize = isTablet ? 19.0 : 16.0;
     final btnRadius = isTablet ? 28.0 : 22.0;
 
@@ -1918,7 +1886,12 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
                   padding: EdgeInsets.only(top: closePad, right: closePad),
                   child: GestureDetector(
                     onTap: () => Navigator.of(dialogContext).pop(false),
-                    child: Icon(Icons.close, size: closeSize, color: secondaryTextColor),
+                    behavior: HitTestBehavior.opaque,
+                    child: SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: Center(child: Icon(Icons.close, size: closeSize, color: secondaryTextColor)),
+                    ),
                   ),
                 ),
               ),
@@ -1980,19 +1953,24 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
                               ),
                             )),
                       SizedBox(height: isTablet ? 12 : 8),
-                      Row(
-                        children: [
-                          if (!Platform.isIOS) Text('₹$displayPrice', style: TextStyle(fontFamily: 'Poppins', fontWeight: FontWeight.w700, fontSize: priceSize, color: textColor)),
-                          if (pkg.durationDays != null) ...[
-                            SizedBox(width: isTablet ? 10 : 8),
-                            Text('/ ${_formatDuration(pkg.durationDays!)}', style: TextStyle(fontFamily: 'Poppins', fontWeight: FontWeight.w400, fontSize: durationSize, color: secondaryTextColor)),
-                          ],
-                        ],
+                      StatefulBuilder(
+                        builder: (context, setDialogState) => EnrollPlanSection(
+                          package: pkg,
+                          selectedPosition: _dialogPlanPosition,
+                          isDark: isDark,
+                          isTablet: isTablet,
+                          textColor: textColor,
+                          secondaryTextColor: secondaryTextColor,
+                          onSelected: (i) {
+                            _dialogPlanPosition = i;
+                            setDialogState(() {});
+                          },
+                        ),
                       ),
                       SizedBox(height: isTablet ? 20 : 16),
                         ComboOfferSection(
                           packageId: _selectedPackage!.packageId,
-                          isCombo: _selectedPackage!.type?.toLowerCase() == 'combo',
+                          isCombo: _selectedPackage!.isCombo,
                           isPurchased: _selectedPackage!.isPurchased,
                           isDark: isDark,
                           isTablet: isTablet,
@@ -2248,56 +2226,5 @@ class _PracticalSeriesScreenState extends State<PracticalSeriesScreen>
       return '${hours}h';
     }
     return '${totalMinutes}m';
-  }
-
-  String _formatSessionDateTime(String isoString) {
-    try {
-      final dt = DateTime.parse(isoString).toLocal();
-      final now = DateTime.now();
-      final hour = dt.hour > 12 ? dt.hour - 12 : (dt.hour == 0 ? 12 : dt.hour);
-      final minute = dt.minute.toString().padLeft(2, '0');
-      final period = dt.hour >= 12 ? 'PM' : 'AM';
-      final time = '$hour:$minute $period';
-
-      if (dt.year == now.year && dt.month == now.month && dt.day == now.day) {
-        return 'Today, $time';
-      }
-
-      final tomorrow = now.add(const Duration(days: 1));
-      if (dt.year == tomorrow.year &&
-          dt.month == tomorrow.month &&
-          dt.day == tomorrow.day) {
-        return 'Tomorrow, $time';
-      }
-
-      const months = [
-        'Jan',
-        'Feb',
-        'Mar',
-        'Apr',
-        'May',
-        'Jun',
-        'Jul',
-        'Aug',
-        'Sep',
-        'Oct',
-        'Nov',
-        'Dec'
-      ];
-      return '${months[dt.month - 1]} ${dt.day}, $time';
-    } catch (_) {
-      return 'Upcoming';
-    }
-  }
-
-  String _formatDuration(int days) {
-    if (days >= 365) {
-      final years = days ~/ 365;
-      return '$years year${years > 1 ? 's' : ''}';
-    } else if (days >= 30) {
-      final months = days ~/ 30;
-      return '$months month${months > 1 ? 's' : ''}';
-    }
-    return '$days days';
   }
 }

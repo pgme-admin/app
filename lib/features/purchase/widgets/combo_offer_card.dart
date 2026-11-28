@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:pgme/core/services/dashboard_service.dart';
 import 'package:pgme/core/theme/app_theme.dart';
+import 'package:pgme/core/utils/purchase_display.dart';
 import 'package:pgme/core/utils/web_store_launcher.dart';
 
 /// Self-loading wrapper around [ComboOfferCard].
@@ -115,9 +116,7 @@ class ComboOfferCard extends StatelessWidget {
     required this.onTake,
   });
 
-  String _formatPrice(num price) {
-    return '\u{20B9}${price.toStringAsFixed(price.truncateToDouble() == price ? 0 : 2).replaceAllMapped(RegExp(r'(\d{1,3})(?=(\d{3})+(?!\d))'), (Match m) => '${m[1]},')}';
-  }
+  String _formatPrice(num price) => formatRupees(price);
 
   @override
   Widget build(BuildContext context) {

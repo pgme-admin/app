@@ -6,6 +6,20 @@ part of 'package_model.dart';
 // JsonSerializableGenerator
 // **************************************************************************
 
+BundledPackage _$BundledPackageFromJson(Map<String, dynamic> json) =>
+    BundledPackage(
+      packageId: json['package_id'] as String,
+      name: json['name'] as String?,
+      thumbnailUrl: json['thumbnail_url'] as String?,
+    );
+
+Map<String, dynamic> _$BundledPackageToJson(BundledPackage instance) =>
+    <String, dynamic>{
+      'package_id': instance.packageId,
+      'name': instance.name,
+      'thumbnail_url': instance.thumbnailUrl,
+    };
+
 PackageTier _$PackageTierFromJson(Map<String, dynamic> json) => PackageTier(
       index: (json['index'] as num).toInt(),
       name: json['name'] as String,
@@ -48,6 +62,7 @@ Map<String, dynamic> _$CurrentTierInfoToJson(CurrentTierInfo instance) =>
 PackageModel _$PackageModelFromJson(Map<String, dynamic> json) => PackageModel(
       packageId: json['package_id'] as String,
       name: json['name'] as String,
+      subjectId: json['subject_id'] as String?,
       type: json['package_type'] as String?,
       packageTypeSlug: json['package_type_slug'] as String?,
       description: json['description'] as String?,
@@ -68,6 +83,8 @@ PackageModel _$PackageModelFromJson(Map<String, dynamic> json) => PackageModel(
       displayOrder: (json['display_order'] as num?)?.toInt() ?? 0,
       isPurchased: json['is_purchased'] as bool? ?? false,
       accessRevoked: json['access_revoked'] as bool? ?? false,
+      previousAccessEnded: _isTrue(json['previous_access_ended']),
+      previousAccessEndedAt: _textOrNull(json['previous_access_ended_at']),
       expiresAt: json['expires_at'] as String?,
       hasTiers: json['has_tiers'] as bool? ?? false,
       tiers: (json['tiers'] as List<dynamic>?)
@@ -80,12 +97,14 @@ PackageModel _$PackageModelFromJson(Map<String, dynamic> json) => PackageModel(
           ? null
           : CurrentTierInfo.fromJson(
               json['current_tier'] as Map<String, dynamic>),
+      bundledPackages: _bundledFromJson(json['bundled_packages']),
     );
 
 Map<String, dynamic> _$PackageModelToJson(PackageModel instance) =>
     <String, dynamic>{
       'package_id': instance.packageId,
       'name': instance.name,
+      'subject_id': instance.subjectId,
       'package_type': instance.type,
       'package_type_slug': instance.packageTypeSlug,
       'description': instance.description,
@@ -105,6 +124,8 @@ Map<String, dynamic> _$PackageModelToJson(PackageModel instance) =>
       'display_order': instance.displayOrder,
       'is_purchased': instance.isPurchased,
       'access_revoked': instance.accessRevoked,
+      'previous_access_ended': instance.previousAccessEnded,
+      'previous_access_ended_at': instance.previousAccessEndedAt,
       'expires_at': instance.expiresAt,
       'has_tiers': instance.hasTiers,
       'tiers': instance.tiers,
@@ -112,4 +133,5 @@ Map<String, dynamic> _$PackageModelToJson(PackageModel instance) =>
       'current_tier_index': instance.currentTierIndex,
       'current_tier_name': instance.currentTierName,
       'current_tier': instance.currentTier,
+      'bundled_packages': instance.bundledPackages,
     };

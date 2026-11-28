@@ -7,6 +7,7 @@ import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/features/books/providers/book_provider.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
+import 'package:pgme/core/utils/display_format.dart';
 
 class BookRequestConfirmationScreen extends StatefulWidget {
   final String requestId;
@@ -198,7 +199,7 @@ class _BookRequestConfirmationScreenState
                           SizedBox(height: isTablet ? 16 : 12),
                           _buildDetailRow(
                             'Total Amount',
-                            '\u{20B9}${_order?.totalAmount ?? 0}',
+                            formatInr(_order?.totalAmount ?? 0),
                             textColor,
                             secondaryTextColor,
                             isTablet: isTablet,

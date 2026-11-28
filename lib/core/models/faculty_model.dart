@@ -1,4 +1,5 @@
 import 'package:json_annotation/json_annotation.dart';
+import 'package:pgme/core/utils/json_fields.dart';
 
 part 'faculty_model.g.dart';
 
@@ -22,6 +23,11 @@ class FacultyModel {
   @JsonKey(defaultValue: '')
   final String specialization;
 
+  /// Names of all their subjects, primary first (empty from servers that
+  /// send one subject only).
+  @JsonKey(defaultValue: <String>[])
+  final List<String> subjects;
+
   @JsonKey(name: 'is_active', defaultValue: true)
   final bool isActive;
 
@@ -36,12 +42,17 @@ class FacultyModel {
     this.qualifications,
     this.experienceYears,
     required this.specialization,
+    this.subjects = const [],
     required this.isActive,
     this.createdAt,
   });
 
   factory FacultyModel.fromJson(Map<String, dynamic> json) =>
-      _$FacultyModelFromJson(json);
+      _$FacultyModelFromJson({...json, 'subjects': facultySubjectNames(json)});
+
+  /// The specialization and subjects to show under the name.
+  List<String> get subjectLines =>
+      facultySubjectLines(specialization, subjects);
 
   Map<String, dynamic> toJson() => _$FacultyModelToJson(this);
 
@@ -53,6 +64,7 @@ class FacultyModel {
     String? qualifications,
     int? experienceYears,
     String? specialization,
+    List<String>? subjects,
     bool? isActive,
     String? createdAt,
   }) {
@@ -64,6 +76,7 @@ class FacultyModel {
       qualifications: qualifications ?? this.qualifications,
       experienceYears: experienceYears ?? this.experienceYears,
       specialization: specialization ?? this.specialization,
+      subjects: subjects ?? this.subjects,
       isActive: isActive ?? this.isActive,
       createdAt: createdAt ?? this.createdAt,
     );

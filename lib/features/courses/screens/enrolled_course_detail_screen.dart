@@ -6,6 +6,8 @@ import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/models/series_model.dart';
 import 'package:pgme/core/services/dashboard_service.dart';
+import 'package:pgme/core/widgets/skeletons.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
 
 class EnrolledCourseDetailScreen extends StatefulWidget {
   final String seriesId;
@@ -85,10 +87,7 @@ class _EnrolledCourseDetailScreenState
       appBar: AppBar(
         backgroundColor: backgroundColor,
         elevation: 0,
-        leading: IconButton(
-          icon: Icon(Icons.arrow_back, color: textColor, size: isTablet ? 28 : 24),
-          onPressed: () => context.pop(),
-        ),
+        leading: AppBackButton(color: textColor),
         title: Text(
           _series?.title ?? 'Series Details',
           style: TextStyle(
@@ -104,6 +103,7 @@ class _EnrolledCourseDetailScreenState
         actions: [
           IconButton(
             icon: Icon(Icons.search, color: textColor, size: isTablet ? 28 : 24),
+            tooltip: 'Search',
             onPressed: () {
               // Search functionality
             },
@@ -111,11 +111,7 @@ class _EnrolledCourseDetailScreenState
         ],
       ),
       body: _isLoading
-          ? Center(
-              child: CircularProgressIndicator(
-                color: isDark ? const Color(0xFF00BEFA) : const Color(0xFF2470E4),
-              ),
-            )
+          ? const SkeletonRowList(rowHeight: 88, itemCount: 5)
           : _error != null
               ? Center(
                   child: Column(

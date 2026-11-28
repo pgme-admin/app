@@ -1,13 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:pgme/core/utils/epub_reader_theme.dart';
 
-/// Highlight colours offered in the reader (names match the backend's
-/// allowed values).
-const epubHighlightColors = <String, Color>{
-  'yellow': Color(0xFFFFD84D),
-  'green': Color(0xFF7ED58C),
-  'blue': Color(0xFF7DB8FF),
-  'pink': Color(0xFFFF93BE),
-};
+export 'package:pgme/core/utils/epub_reader_theme.dart'
+    show epubHighlightColors;
 
 /// Floating menu shown over a text selection or a tapped highlight, in the
 /// style of Apple Books: colour dots, then underline, note and remove.

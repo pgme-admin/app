@@ -116,6 +116,18 @@ class SessionAccessStatus {
   @JsonKey(name: 'purchased_at')
   final String? purchasedAt;
 
+  /// Who can join: 'everyone' (default), 'subscribers_free', 'subscribers_only'.
+  @JsonKey(name: 'access_mode', defaultValue: 'everyone')
+  final String accessMode;
+
+  /// Included with one of the student's package subscriptions.
+  @JsonKey(name: 'included', defaultValue: false)
+  final bool included;
+
+  /// FREE, PURCHASED, INCLUDED, PAYMENT_REQUIRED or SUBSCRIPTION_REQUIRED.
+  @JsonKey(name: 'reason_code')
+  final String? reasonCode;
+
   SessionAccessStatus({
     required this.hasAccess,
     required this.isFree,
@@ -123,6 +135,9 @@ class SessionAccessStatus {
     this.compareAtPrice,
     this.purchaseId,
     this.purchasedAt,
+    this.accessMode = 'everyone',
+    this.included = false,
+    this.reasonCode,
   });
 
   factory SessionAccessStatus.fromJson(Map<String, dynamic> json) =>

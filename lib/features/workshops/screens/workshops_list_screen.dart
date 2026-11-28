@@ -7,6 +7,11 @@ import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/services/workshop_service.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
+import 'package:pgme/core/utils/display_format.dart';
+import 'package:pgme/core/widgets/screen_title_bar.dart';
+import 'package:pgme/core/widgets/skeletons.dart';
+import 'package:pgme/core/widgets/state_views.dart';
+import 'package:pgme/core/widgets/tappable.dart';
 
 /// Browse upcoming multi-day workshops.
 ///
@@ -33,9 +38,12 @@ class _WorkshopsListScreenState extends State<WorkshopsListScreen> {
   }
 
   Future<void> _load() async {
+    // Pull to refresh keeps the cards on screen; only the first load (or a
+    // retry from the error state) shows the placeholder.
+    final isRefresh = _workshops.isNotEmpty;
     if (mounted) {
       setState(() {
-        _isLoading = true;
+        if (!isRefresh) _isLoading = true;
         _error = null;
       });
     }
@@ -48,12 +56,18 @@ class _WorkshopsListScreenState extends State<WorkshopsListScreen> {
         });
       }
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          _error = e.toString().replaceAll('Exception: ', '');
-          _isLoading = false;
-        });
+      if (!mounted) return;
+      if (isRefresh) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(friendlyErrorMessage(e)),
+          action: SnackBarAction(label: 'Retry', onPressed: _load),
+        ));
+        return;
       }
+      setState(() {
+        _error = friendlyErrorMessage(e);
+        _isLoading = false;
+      });
     }
   }
 
@@ -77,49 +91,26 @@ class _WorkshopsListScreenState extends State<WorkshopsListScreen> {
       backgroundColor: backgroundColor,
       body: Column(
         children: [
-          SizedBox(height: topPadding),
-          Padding(
-            padding: const EdgeInsets.only(top: 16, bottom: 17),
-            child: Stack(
-              children: [
-                Positioned(
-                  left: hPadding,
-                  child: GestureDetector(
-                    onTap: () {
-                      if (context.canPop()) {
-                        context.pop();
-                      } else {
-                        context.go('/home');
-                      }
-                    },
-                    child: SizedBox(
-                      width: isTablet ? 30 : 24,
-                      height: isTablet ? 30 : 24,
-                      child: Icon(Icons.arrow_back,
-                          size: isTablet ? 30 : 24, color: textColor),
-                    ),
-                  ),
-                ),
-                Center(
-                  child: Text(
-                    'Workshops',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontFamily: 'Poppins',
-                      fontWeight: FontWeight.w500,
-                      fontSize: isTablet ? 26 : 20,
-                      height: 1.0,
-                      letterSpacing: -0.5,
-                      color: textColor,
-                    ),
-                  ),
-                ),
-              ],
-            ),
+          ScreenTitleBar(
+            title: 'Workshops',
+            onBack: () {
+              if (context.canPop()) {
+                context.pop();
+              } else {
+                context.go('/home');
+              }
+            },
+            color: textColor,
+            topInset: topPadding,
+            horizontalPadding: hPadding,
+            fontSize: isTablet ? 26 : 20,
+            arrowSize: isTablet ? 30 : 24,
           ),
           Expanded(
             child: _isLoading
-                ? const Center(child: CircularProgressIndicator())
+                ? SkeletonCardList(
+                    padding: EdgeInsets.fromLTRB(hPadding, 4, hPadding, 16),
+                  )
                 : _error != null
                     ? _buildError(textColor, iconColor)
                     : _workshops.isEmpty
@@ -150,25 +141,9 @@ class _WorkshopsListScreenState extends State<WorkshopsListScreen> {
   }
 
   Widget _buildError(Color textColor, Color iconColor) {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(32),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.error_outline, size: 64, color: iconColor),
-            const SizedBox(height: 16),
-            Text(
-              _error ?? 'Failed to load workshops',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                  fontFamily: 'Poppins', fontSize: 16, color: textColor),
-            ),
-            const SizedBox(height: 16),
-            ElevatedButton(onPressed: _load, child: const Text('Retry')),
-          ],
-        ),
-      ),
+    return AppErrorState(
+      message: _error ?? 'Failed to load workshops',
+      onRetry: _load,
     );
   }
 
@@ -230,39 +205,27 @@ class _WorkshopCard extends StatelessWidget {
     required this.iconColor,
   });
 
-  /// "12–14 Mar" for a run, "12 Mar" for a single day.
+  /// "12–14 Mar 2027" for a run, "12 Mar 2027" for a single day (IST), the
+  /// same as the workshop's own page.
   String _dateRange() {
-    try {
-      final s = DateTime.parse(workshop.startDate).toLocal();
-      final e = DateTime.parse(workshop.endDate).toLocal();
-      const months = [
-        'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-        'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
-      ];
-      if (s.year == e.year && s.month == e.month && s.day == e.day) {
-        return '${months[s.month - 1]} ${s.day}';
-      }
-      if (s.month == e.month && s.year == e.year) {
-        return '${s.day}–${e.day} ${months[s.month - 1]}';
-      }
-      return '${months[s.month - 1]} ${s.day} – ${months[e.month - 1]} ${e.day}';
-    } catch (_) {
-      return '';
-    }
+    final s = parseApiDate(workshop.startDate);
+    final e = parseApiDate(workshop.endDate);
+    if (s == null || e == null) return '';
+    return formatIstDateRange(s, e);
   }
 
   String _priceLabel() {
     if (Platform.isIOS) return '';
-    final p = workshop.price;
-    return '₹${p.toString().replaceAllMapped(RegExp(r'(\d{1,3})(?=(\d{3})+(?!\d))'), (m) => '${m[1]},')}';
+    return formatInr(workshop.price);
   }
 
   @override
   Widget build(BuildContext context) {
     final isTablet = ResponsiveHelper.isTablet(context);
 
-    return GestureDetector(
+    return Tappable(
       onTap: () => context.push('/workshop/${workshop.workshopId}'),
+      pressedOpacity: 0.8,
       child: Container(
         decoration: BoxDecoration(
           color: cardBgColor,
@@ -349,13 +312,17 @@ class _WorkshopCard extends StatelessWidget {
                       Icon(Icons.calendar_today,
                           size: isTablet ? 16 : 13, color: iconColor),
                       const SizedBox(width: 6),
-                      Text(
-                        _dateRange(),
-                        style: TextStyle(
-                          fontFamily: 'Poppins',
-                          fontWeight: FontWeight.w400,
-                          fontSize: isTablet ? 15 : 12,
-                          color: textColor,
+                      Flexible(
+                        child: Text(
+                          _dateRange(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontFamily: 'Poppins',
+                            fontWeight: FontWeight.w400,
+                            fontSize: isTablet ? 15 : 12,
+                            color: textColor,
+                          ),
                         ),
                       ),
                       if (workshop.totalDurationMinutes > 0) ...[

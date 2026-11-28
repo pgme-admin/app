@@ -12,9 +12,10 @@ import 'package:pgme/core/services/user_service.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/widgets/address_bottom_sheet.dart';
-import 'package:pgme/core/widgets/gateway_widget.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
 import 'package:pgme/core/utils/web_store_launcher.dart';
+import 'package:pgme/core/utils/package_pricing.dart';
+import 'package:pgme/features/purchase/widgets/checkout_payment_page.dart';
 
 /// Shows an upgrade bottom sheet for a tiered package.
 ///
@@ -113,24 +114,10 @@ class _UpgradeSheetState extends State<_UpgradeSheet> {
     }
   }
 
-  String _formatPrice(num price) {
-    return '\u{20B9}${price.toStringAsFixed(price.truncateToDouble() == price ? 0 : 2).replaceAllMapped(RegExp(r'(\d{1,3})(?=(\d{3})+(?!\d))'), (Match m) => '${m[1]},')}';
-  }
-
-  String _formatDuration(int days) {
-    if (days >= 365) {
-      final years = days ~/ 365;
-      return '$years ${years == 1 ? 'year' : 'years'}';
-    } else if (days >= 30) {
-      final months = days ~/ 30;
-      return '$months ${months == 1 ? 'month' : 'months'}';
-    } else {
-      return '$days ${days == 1 ? 'day' : 'days'}';
-    }
-  }
+  String _formatPrice(num price) => formatRupees(price);
 
   Future<void> _processUpgrade() async {
-    if (_selectedTierIndex == null) return;
+    if (_selectedTierIndex == null || _isProcessing) return;
 
     // iOS: redirect to web store
     if (WebStoreLauncher.shouldUseWebStore) {
@@ -138,9 +125,14 @@ class _UpgradeSheetState extends State<_UpgradeSheet> {
         context,
         productType: 'packages',
         productId: widget.package.packageId,
+        tierIndex: _selectedTierIndex,
       );
       return;
     }
+
+    // Busy from the first tap: a second tap while the profile loads must not
+    // open a second address sheet.
+    setState(() => _isProcessing = true);
 
     // Collect billing address
     Address? savedAddress;
@@ -160,7 +152,10 @@ class _UpgradeSheetState extends State<_UpgradeSheet> {
       couponProductId: widget.package.packageId,
       couponTierIndex: _selectedTierIndex,
     );
-    if (addressResult == null || !mounted) return;
+    if (addressResult == null || !mounted) {
+      if (mounted) setState(() => _isProcessing = false);
+      return;
+    }
     final billingAddress = addressResult['billing']!;
     final couponCode = addressResult['coupon_code'] as String?;
     final termsAccepted = addressResult['terms_accepted'] as bool?;
@@ -193,15 +188,16 @@ class _UpgradeSheetState extends State<_UpgradeSheet> {
 
       if (!mounted) return;
 
-      final paymentResult = await Navigator.of(context, rootNavigator: true).push<GatewayResponse>(
-        MaterialPageRoute(
-          builder: (context) => GatewayWidget(
-            paymentSession: paymentSession,
-            onPaymentComplete: (response) {
-              Navigator.pop(context, response);
-            },
-          ),
-          fullscreenDialog: true,
+      PackageTier? target;
+      for (final t in widget.package.tiers ?? const <PackageTier>[]) {
+        if (t.index == _selectedTierIndex) target = t;
+      }
+      final paymentResult = await openPaymentPage(
+        context,
+        session: paymentSession,
+        summary: CheckoutSummary(
+          title: widget.package.name,
+          detail: target == null ? 'Plan upgrade' : 'Upgrade to ${tierDisplayTitle(target)}',
         ),
       );
 
@@ -328,7 +324,7 @@ class _UpgradeSheetState extends State<_UpgradeSheet> {
                           SizedBox(width: isTablet ? 12 : 8),
                           Expanded(
                             child: Text(
-                              'Current plan: ${currentTier.name} (${_formatDuration(currentTier.durationDays)})',
+                              'Current plan: ${tierDisplayTitle(currentTier)}',
                               style: TextStyle(
                                 fontFamily: 'Poppins',
                                 fontSize: isTablet ? 15 : 13,
@@ -397,7 +393,7 @@ class _UpgradeSheetState extends State<_UpgradeSheet> {
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      tier.name,
+                                      tierDisplayTitle(tier),
                                       style: TextStyle(
                                         fontFamily: 'Poppins',
                                         fontWeight: FontWeight.w600,
@@ -405,14 +401,15 @@ class _UpgradeSheetState extends State<_UpgradeSheet> {
                                         color: textColor,
                                       ),
                                     ),
-                                    Text(
-                                      _formatDuration(tier.durationDays),
-                                      style: TextStyle(
-                                        fontFamily: 'Poppins',
-                                        fontSize: isTablet ? 14 : 12,
-                                        color: secondaryText,
+                                    if (tierDisplaySubtitle(tier) != null)
+                                      Text(
+                                        tierDisplaySubtitle(tier)!,
+                                        style: TextStyle(
+                                          fontFamily: 'Poppins',
+                                          fontSize: isTablet ? 14 : 12,
+                                          color: secondaryText,
+                                        ),
                                       ),
-                                    ),
                                   ],
                                 ),
                               ),

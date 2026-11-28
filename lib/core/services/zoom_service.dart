@@ -34,6 +34,20 @@ class ZoomJoinException implements Exception {
   String toString() => message;
 }
 
+/// The server would not hand out a meeting signature (the class is not open
+/// yet, the session has no meeting, no access). Nothing is wrong with the Zoom
+/// SDK, so callers must NOT reset or retry the SDK for this: on iOS,
+/// uninitialising and re-initialising MobileRTC after such a refusal crashed
+/// the app (EXC_BAD_ACCESS inside MobileRTC, found 28 Nov on the simulator).
+class ZoomServerRefusedException extends ZoomJoinException {
+  ZoomServerRefusedException(String message, {String? technicalDetails})
+      : super(
+          type: ZoomErrorType.joinFailed,
+          message: message,
+          technicalDetails: technicalDetails,
+        );
+}
+
 /// Response model for the Zoom SDK signature from backend
 class ZoomSignatureResponse {
   final String sdkKey;
@@ -98,6 +112,8 @@ class ZoomMeetingService {
   /// Use when the SDK may be in a bad state (e.g. after app backgrounding).
   Future<void> resetSDK() async {
     debugPrint('=== ZoomMeetingService: Resetting SDK ===');
+    // Never uninitialise an SDK this service did not initialise.
+    if (!_isInitialized) return;
     try {
       await _zoomSdk.unInitZoom();
     } catch (_) {}
@@ -135,7 +151,21 @@ class ZoomMeetingService {
     try {
       debugPrint('=== ZoomMeetingService: Joining meeting ===');
 
-      // Ensure SDK is initialized before anything else
+      // Ask the server first: when it refuses (class not open, no meeting, no
+      // access) the Zoom SDK is never touched, and the refusal is reported as
+      // such so no caller resets or retries the SDK because of it.
+      final ZoomSignatureResponse zoomSignature;
+      try {
+        zoomSignature = await getZoomSignature(sessionId);
+      } catch (e) {
+        final text = e.toString().replaceFirst('Exception: ', '').trim();
+        throw ZoomServerRefusedException(
+          text.isEmpty ? 'This class cannot be joined right now.' : text,
+          technicalDetails: e.toString(),
+        );
+      }
+      debugPrint('Joining meeting: ${zoomSignature.meetingNumber}');
+
       final initialized = await initZoomSDK();
       if (!initialized) {
         throw ZoomJoinException(
@@ -143,10 +173,6 @@ class ZoomMeetingService {
           message: 'Failed to initialize Zoom SDK. Please try again.',
         );
       }
-
-      // Get the SDK signature from backend
-      final zoomSignature = await getZoomSignature(sessionId);
-      debugPrint('Joining meeting: ${zoomSignature.meetingNumber}');
 
       // Authenticate with SDK using JWT token
       debugPrint('Authenticating with Zoom SDK...');

@@ -13,6 +13,7 @@ import 'package:pgme/core_ios/utils/responsive_helper.dart';
 import 'package:pgme/core_ios/utils/web_store_launcher.dart';
 import 'package:pgme/core_ios/widgets/app_dialog.dart';
 import 'package:pgme/core/widgets/live_label.dart';
+import 'package:pgme/features_ios/sessions/widgets/subscription_required_sheet.dart';
 
 class SessionDetailsScreen extends StatefulWidget {
   final String sessionId;
@@ -107,6 +108,20 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
   bool get _isEnrolled => _enrollmentStatus?['is_enrolled'] == true;
   bool get _hasAccess => _accessStatus?.hasAccess ?? _session?.isFree ?? true;
 
+  /// Only package subscribers may join and this student is not one (and has
+  /// not paid for the session either).
+  bool get _needsSubscription =>
+      (_session?.needsSubscription ?? false) && !(_accessStatus?.hasAccess ?? false);
+
+  void _showSubscriptionSheet([SessionAccessException? refusal]) {
+    if (!mounted) return;
+    showSubscriptionRequiredSheet(
+      context,
+      packageNames: refusal?.packageNames ?? _session?.accessPackageNames ?? 'package',
+      packageId: refusal?.packageId ?? _session?.accessPackageId,
+    );
+  }
+
   Future<void> _loadSessionDetails() async {
     try {
       setState(() {
@@ -142,7 +157,8 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
   Future<void> _checkAccessStatus() async {
     if (_session == null) return;
 
-    if (_session!.isFree) {
+    // A session with a package rule always asks the server.
+    if (_session!.isFree && !_session!.hasAccessRule) {
       setState(() {
         _accessStatus = SessionAccessStatus(
           hasAccess: true,
@@ -204,6 +220,13 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
         ]);
         showAppDialog(context, message: 'Successfully enrolled!', type: AppDialogType.success);
       }
+    } on SessionAccessException catch (e) {
+      if (!mounted) return;
+      if (e.subscriptionRequired) {
+        _showSubscriptionSheet(e);
+      } else {
+        _showError(e.message);
+      }
     } catch (e) {
       if (mounted) _showError('Failed to enroll: $e');
     } finally {
@@ -245,6 +268,11 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
       if (mounted) setState(() => _isJoiningZoom = false);
     }
 
+    if (_needsSubscription) {
+      _showSubscriptionSheet();
+      return;
+    }
+
     if (!_hasAccess && !_isEnrolled) {
       showAppDialog(context, message: 'Please purchase or enroll in this session to join');
       return;
@@ -264,6 +292,13 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
             ),
           );
         }
+      }
+    } on SessionAccessException catch (e) {
+      if (!mounted) return;
+      if (e.subscriptionRequired) {
+        _showSubscriptionSheet(e);
+      } else {
+        _showError(e.message);
       }
     } catch (e) {
       if (mounted) {
@@ -639,7 +674,11 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
                                 else
                                   _buildBadge(_getStatusText(), _getStatusColor(isDark)),
                                 _buildBadge('${_session?.durationMinutes ?? 0} MINUTES', iconColor),
-                                if (!isFree)
+                                if (_session?.includedForYou == true)
+                                  _buildBadge('INCLUDED', Colors.green, icon: Icons.workspace_premium_outlined)
+                                else if (_needsSubscription)
+                                  _buildBadge('SUBSCRIBERS ONLY', iconColor, icon: Icons.lock)
+                                else if (!isFree)
                                   _buildBadge(
                                     _hasAccess ? 'PURCHASED' : _formatPrice(price),
                                     _hasAccess ? Colors.green : Colors.orange,
@@ -937,6 +976,11 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
     final isUserEnrolled = _isEnrolled;
     final hasUserAccess = _hasAccess;
 
+    // Case 0: only package subscribers can join, and this student is not one
+    if (_needsSubscription) {
+      return _buildSubscriptionRequiredContent(textColor, secondaryTextColor, iconColor, buttonColor);
+    }
+
     // Case 1: Free + Enrolled OR Paid + Purchased
     if ((isFree && isUserEnrolled) || (!isFree && hasUserAccess)) {
       return _buildAccessGrantedContent(isDark, textColor, secondaryTextColor, iconColor, buttonColor);
@@ -984,6 +1028,16 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
                       ),
                     ),
                     const SizedBox(height: 2),
+                    if (_session?.includedForYou == true) ...[
+                      Text(
+                        'Included with your ${_session!.includedPackageName} subscription',
+                        style: TextStyle(
+                          fontFamily: 'Poppins', fontWeight: FontWeight.w500,
+                          fontSize: isTablet ? 15 : 12, color: Colors.green,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                    ],
                     Text(
                       _canJoinNow
                           ? 'Session is ready to join!'
@@ -1058,7 +1112,9 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'This session is free!',
+                      _session?.includedForYou == true
+                          ? 'Included with your ${_session!.includedPackageName} subscription'
+                          : 'This session is free!',
                       style: TextStyle(
                         fontFamily: 'Poppins', fontWeight: FontWeight.w600,
                         fontSize: isTablet ? 17 : 14, color: textColor,
@@ -1158,6 +1214,24 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
             fontSize: isTablet ? 17 : 14, color: secondaryTextColor,
           ),
         ),
+        if (_session?.isFreeForSubscribers == true && _session?.includedForYou != true) ...[
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              const Icon(Icons.workspace_premium_outlined, color: Colors.green, size: 18),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  'Free for ${_session!.accessPackageNames} subscribers',
+                  style: TextStyle(
+                    fontFamily: 'Poppins', fontWeight: FontWeight.w500,
+                    fontSize: isTablet ? 15 : 13, color: Colors.green,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
         const SizedBox(height: 16),
 
         _buildScheduleInfo(iconColor, textColor, secondaryTextColor),
@@ -1195,6 +1269,81 @@ class _SessionDetailsScreenState extends State<SessionDetailsScreen>
                         ),
                       ],
                     ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Only package subscribers can join: names the package (iOS: learn more
+  /// on the PGME website).
+  Widget _buildSubscriptionRequiredContent(
+    Color textColor, Color secondaryTextColor, Color iconColor, Color buttonColor,
+  ) {
+    final isTablet = ResponsiveHelper.isTablet(context);
+    final names = _session?.accessPackageNames ?? 'package';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: iconColor.withValues(alpha: 0.1),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: iconColor.withValues(alpha: 0.3)),
+          ),
+          child: Row(
+            children: [
+              Icon(Icons.workspace_premium_outlined, color: iconColor, size: isTablet ? 30 : 24),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'For $names subscribers',
+                      style: TextStyle(
+                        fontFamily: 'Poppins', fontWeight: FontWeight.w600,
+                        fontSize: isTablet ? 17 : 14, color: textColor,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Only subscribers of $names can register and join',
+                      style: TextStyle(
+                        fontFamily: 'Poppins', fontWeight: FontWeight.w400,
+                        fontSize: isTablet ? 15 : 12, color: secondaryTextColor,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+
+        _buildScheduleInfo(iconColor, textColor, secondaryTextColor),
+        const SizedBox(height: 24),
+
+        GestureDetector(
+          onTap: () => openAccessPackage(context, _session?.accessPackageId),
+          child: Container(
+            width: double.infinity,
+            height: isTablet ? 60 : 48,
+            decoration: BoxDecoration(
+              color: buttonColor,
+              borderRadius: BorderRadius.circular(isTablet ? 28 : 22),
+            ),
+            child: Center(
+              child: Text(
+                'LEARN MORE',
+                style: TextStyle(
+                  fontFamily: 'Poppins', fontWeight: FontWeight.w500,
+                  fontSize: isTablet ? 20 : 16, height: 1.11, letterSpacing: 0.09, color: Colors.white,
+                ),
+              ),
             ),
           ),
         ),

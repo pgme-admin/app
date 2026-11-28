@@ -8,6 +8,8 @@ import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/features/books/providers/book_provider.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/utils/web_store_launcher.dart';
+import 'package:pgme/core/widgets/tappable.dart';
+import 'package:pgme/core/utils/display_format.dart';
 
 class BookCartScreen extends StatelessWidget {
   const BookCartScreen({super.key});
@@ -42,10 +44,7 @@ class BookCartScreen extends StatelessWidget {
             padding: EdgeInsets.only(top: topPadding + (isTablet ? 21 : 16), left: hPadding, right: hPadding),
             child: Row(
               children: [
-                GestureDetector(
-                  onTap: () => context.pop(),
-                  child: Icon(Icons.arrow_back, size: isTablet ? 30 : 24, color: textColor),
-                ),
+                AppBackButton(color: textColor),
                 const Spacer(),
                 Text(
                   'Shopping Cart',
@@ -57,7 +56,7 @@ class BookCartScreen extends StatelessWidget {
                   ),
                 ),
                 const Spacer(),
-                SizedBox(width: isTablet ? 30 : 24),
+                const SizedBox(width: AppBackButton.defaultBoxSize), // mirrors the back button
               ],
             ),
           ),
@@ -158,7 +157,7 @@ class BookCartScreen extends StatelessWidget {
                           ),
                         ),
                         Text(
-                          '\u{20B9}${provider.cartSubtotal}',
+                          formatInr(provider.cartSubtotal),
                           style: TextStyle(
                             fontSize: isTablet ? 17 : 14,
                             color: textColor,
@@ -179,7 +178,7 @@ class BookCartScreen extends StatelessWidget {
                           ),
                         ),
                         Text(
-                          '\u{20B9}${provider.shippingCost}',
+                          formatInr(provider.shippingCost),
                           style: TextStyle(
                             fontSize: isTablet ? 17 : 14,
                             color: textColor,
@@ -203,7 +202,7 @@ class BookCartScreen extends StatelessWidget {
                           ),
                         ),
                         Text(
-                          '\u{20B9}${provider.cartTotal}',
+                          formatInr(provider.cartTotal),
                           style: TextStyle(
                             fontSize: isTablet ? 22 : 18,
                             fontWeight: FontWeight.w600,
@@ -333,7 +332,7 @@ class BookCartScreen extends StatelessWidget {
                   ),
                 SizedBox(height: isTablet ? 10 : 8),
                 Text(
-                  '\u{20B9}${item.price}',
+                  formatInr(item.price),
                   style: TextStyle(
                     fontFamily: 'Poppins',
                     fontWeight: FontWeight.w600,
@@ -374,6 +373,7 @@ class BookCartScreen extends StatelessWidget {
                     // Remove button
                     IconButton(
                       onPressed: () => provider.removeFromCart(item.bookId),
+                      tooltip: 'Remove from cart',
                       icon: Icon(
                         Icons.delete_outline,
                         size: isTablet ? 30 : 24,

@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/services/app_settings_service.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
+import 'package:pgme/core/widgets/tappable.dart';
 
 class HelpScreen extends StatefulWidget {
   const HelpScreen({super.key});
@@ -115,24 +115,7 @@ class _HelpScreenState extends State<HelpScreen> {
               padding: EdgeInsets.all(isTablet ? 20 : 16),
               child: Row(
                 children: [
-                  GestureDetector(
-                    onTap: () => context.pop(),
-                    child: Container(
-                      width: isTablet ? 54 : 44,
-                      height: isTablet ? 54 : 44,
-                      decoration: BoxDecoration(
-                        color: cardColor,
-                        borderRadius: BorderRadius.circular(isTablet ? 16 : 12),
-                      ),
-                      child: Center(
-                        child: Icon(
-                          Icons.arrow_back_ios_new,
-                          size: isTablet ? 22 : 18,
-                          color: textColor,
-                        ),
-                      ),
-                    ),
-                  ),
+                  AppBackButton(color: textColor, height: isTablet ? 54 : 44),
                   SizedBox(width: isTablet ? 20 : 16),
                   Text(
                     'Help & Support',

@@ -30,6 +30,9 @@ class BookmarkService {
     required String documentId,
     required int pageNumber,
     String? note,
+    // An EPUB bookmark's CFI, for servers since 27 Nov 2026 (older ones
+    // ignore it; the note keeps the copy older apps read).
+    String? location,
   }) async {
     try {
       final response = await _apiService.dio.post(
@@ -38,6 +41,7 @@ class BookmarkService {
           'document_id': documentId,
           'page_number': pageNumber,
           if (note != null) 'note': note,
+          if (location != null) 'location': location,
         },
       );
 

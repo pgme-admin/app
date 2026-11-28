@@ -50,8 +50,13 @@ class _SuccessScreenState extends State<SuccessScreen> {
     final buttonFontSize = isTablet ? 21.0 : 15.0;
     final hPadding = isTablet ? 40.0 : 28.0;
 
+    // Nothing is under this screen (the purchase replaced the stack): Back
+    // does what the button does instead of closing the app.
     return PopScope(
       canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) context.go('/home?subscribed=true');
+      },
       child: Scaffold(
       backgroundColor: backgroundColor,
       body: SafeArea(

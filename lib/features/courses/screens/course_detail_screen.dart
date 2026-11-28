@@ -11,6 +11,8 @@ import 'package:pgme/core/utils/web_store_launcher.dart';
 import 'package:pgme/core/models/series_model.dart';
 import 'package:pgme/core/models/module_model.dart';
 import 'package:pgme/core/models/series_document_model.dart';
+import 'package:pgme/core/widgets/skeletons.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
 
 class CourseDetailScreen extends StatefulWidget {
   final String seriesId;
@@ -111,12 +113,13 @@ class _CourseDetailScreenState extends State<CourseDetailScreen>
       appBar: AppBar(
         backgroundColor: backgroundColor,
         elevation: 0,
-        leading: IconButton(
-          icon: Icon(Icons.arrow_back, color: textColor, size: isTablet ? 28 : 24),
-          onPressed: () => context.pop(),
-        ),
+        leading: AppBackButton(color: textColor),
+        // Empty while loading: the old placeholder named a subject
+        // ("Anatomy Course") that was wrong for every other course.
         title: Text(
-          _series?.title ?? 'Anatomy Course',
+          _series?.title ?? '',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontFamily: 'Poppins',
             fontWeight: FontWeight.w600,
@@ -132,7 +135,7 @@ class _CourseDetailScreenState extends State<CourseDetailScreen>
         // ],
       ),
       body: _isLoading
-          ? Center(child: CircularProgressIndicator(color: iconColor))
+          ? const SkeletonDetail()
           : _error != null
               ? Center(
                   child: Column(

@@ -46,6 +46,8 @@
         android:usesCleartextTraffic="true"
         android:requestLegacyExternalStorage="true"
         android:largeHeap="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         tools:replace="android:usesCleartextTraffic,android:requestLegacyExternalStorage">
         <activity
             android:name=".MainActivity"
@@ -65,6 +67,11 @@
               android:name="io.flutter.embedding.android.NormalTheme"
               android:resource="@style/NormalTheme"
               />
+            <!-- Links (pgme://, App Links) go to the router. Flutter's
+                 default; set so a change of default cannot switch it off. -->
+            <meta-data
+              android:name="flutter_deeplinking_enabled"
+              android:value="true" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
@@ -75,6 +82,27 @@
                 <category android:name="android.intent.category.DEFAULT"/>
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="pgme"/>
+            </intent-filter>
+            <!-- App Links: web-store links (expiry emails, messages) open the
+                 app when it is installed. Only the paths the app has a screen
+                 for (lib/core/routes/deep_links.dart); checkout, payment
+                 results and sign-in stay in the browser. Verified against
+                 https://<host>/.well-known/assetlinks.json (see
+                 store-frontend/DEEP_LINKS.md). -->
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="https"/>
+                <data android:host="pgmeessentials.com"/>
+                <data android:host="www.pgmeessentials.com"/>
+                <data android:path="/packages"/>
+                <data android:pathPrefix="/packages/"/>
+                <data android:pathPrefix="/sessions/"/>
+                <data android:path="/workshops"/>
+                <data android:pathPrefix="/workshops/"/>
+                <data android:path="/ebooks"/>
+                <data android:pathPrefix="/ebooks/"/>
             </intent-filter>
         </activity>
         <!-- Don't delete the meta-data below.

@@ -114,6 +114,27 @@ class DashboardService {
     }
   }
 
+  /// Sessions running now or starting next, as raw JSON for the home screen's
+  /// "Live now" card (it also reads the weekly-schedule fields directly, so it
+  /// works whichever of them the model carries).
+  Future<List<Map<String, dynamic>>> getHomeLiveSessionsRaw({int limit = 10}) async {
+    try {
+      final response = await _apiService.dio.get(
+        ApiConstants.liveSessions,
+        queryParameters: {'limit': limit, 'upcoming_only': true},
+      );
+      if (response.statusCode == 200 && response.data['success'] == true) {
+        final list = response.data['data']?['sessions'];
+        return list is List
+            ? list.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
+            : <Map<String, dynamic>>[];
+      }
+      throw Exception('Failed to load live sessions');
+    } on DioException catch (e) {
+      throw Exception(_apiService.getErrorMessage(e));
+    }
+  }
+
   /// Get live sessions by series ID (for practical packages)
   Future<List<LiveSessionModel>> getLiveSessionsBySeries(String seriesId) async {
     try {
@@ -459,6 +480,27 @@ class DashboardService {
     }
   }
 
+  /// The same list as raw JSON, so the home screen can read the additive
+  /// access fields (`has_access`, `is_free`, `package_id`,
+  /// `access_expires_at`; absent on older servers).
+  Future<List<Map<String, dynamic>>> getLastWatchedRaw({int limit = 1, String? subjectId}) async {
+    try {
+      final response = await _apiService.dio.get(
+        ApiConstants.lastWatched,
+        queryParameters: {'limit': limit, if (subjectId != null) 'subject_id': subjectId},
+      );
+      if (response.statusCode == 200 && response.data['success'] == true) {
+        final list = response.data['data']?['videos'];
+        return list is List
+            ? list.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
+            : <Map<String, dynamic>>[];
+      }
+      throw Exception('Failed to load last watched videos');
+    } on DioException catch (e) {
+      throw Exception(_apiService.getErrorMessage(e));
+    }
+  }
+
   /// Get faculty list
   /// Use forceRefresh to bypass cache
   Future<List<FacultyModel>> getFaculty({
@@ -547,7 +589,10 @@ class DashboardService {
   }
 
   /// Get series for a specific package
-  Future<({List<SeriesModel> series, bool isPurchased, bool accessRevoked})> getPackageSeries(String packageId) async {
+  /// Also returns the student's access to it. `previousAccessEnded` / `previousAccessEndedAt` come from newer servers
+  /// only (false / null otherwise): the student had this package before and
+  /// the access ended. The package is then sold like any other.
+  Future<({List<SeriesModel> series, bool isPurchased, bool accessRevoked, bool previousAccessEnded, String? previousAccessEndedAt})> getPackageSeries(String packageId) async {
     try {
       debugPrint('=== DashboardService: Getting package series ===');
       debugPrint('Package ID: $packageId');
@@ -562,6 +607,9 @@ class DashboardService {
         final data = response.data['data'];
         final isPurchased = data['is_purchased'] == true;
         final accessRevoked = data['access_revoked'] == true;
+        final previousAccessEnded = data['previous_access_ended'] == true;
+        final endedAt = data['previous_access_ended_at'];
+        final previousAccessEndedAt = endedAt is String && endedAt.isNotEmpty ? endedAt : null;
         final seriesData = data['series'] as List;
         debugPrint('Series data list: $seriesData');
         debugPrint('Is purchased: $isPurchased, Access revoked: $accessRevoked');
@@ -571,7 +619,13 @@ class DashboardService {
             .toList();
 
         debugPrint('√ ${series.length} series retrieved');
-        return (series: series, isPurchased: isPurchased, accessRevoked: accessRevoked);
+        return (
+          series: series,
+          isPurchased: isPurchased,
+          accessRevoked: accessRevoked,
+          previousAccessEnded: previousAccessEnded,
+          previousAccessEndedAt: previousAccessEndedAt,
+        );
       } else {
         debugPrint('✗ Failed to retrieve series');
         throw Exception('Failed to retrieve series');

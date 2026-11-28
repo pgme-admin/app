@@ -5,6 +5,18 @@ import 'package:pgme/core/models/faculty_model.dart';
 import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
+import 'package:pgme/features/home/widgets/home_ui.dart';
+
+/// The one line under a faculty member's name on the home card: every
+/// subject they teach ("Anatomy · Physiology"); with more than two, the
+/// first and a count ("Anatomy +2 more") so the card stays one tidy line or
+/// two. Older servers send one subject: the specialization, as before.
+String facultyCardSubjectLine(FacultyModel member) {
+  final subjects = member.subjects.where((s) => s.trim().isNotEmpty).toList();
+  if (subjects.isEmpty) return member.specialization.trim();
+  if (subjects.length <= 2) return subjects.join(' \u00B7 ');
+  return '${subjects.first} +${subjects.length - 1} more';
+}
 
 class FacultyList extends StatelessWidget {
   final List<FacultyModel> faculty;
@@ -30,7 +42,6 @@ class FacultyList extends StatelessWidget {
     final cardBgColor = isDark ? AppColors.darkCardBackground : const Color(0xFFFFFFFF);
     final isTablet = ResponsiveHelper.isTablet(context);
 
-    final sectionTitleSize = isTablet ? 30.0 : 20.0;
     final hPadding = isTablet ? 24.0 : 16.0;
 
     // On tablet: calculate card width to fit exactly 3 cards on screen
@@ -40,7 +51,7 @@ class FacultyList extends StatelessWidget {
     final double photoSize;
     if (isTablet) {
       final availableWidth = screenWidth - (hPadding * 2); // subtract list padding
-      final cardGap = 20.0;
+      const cardGap = 20.0;
       cardWidth = (availableWidth - (cardGap * 2)) / 3; // 3 cards, 2 gaps
       cardHeight = cardWidth * 1.15; // proportional cards
       photoSize = cardWidth * 0.65; // big photo relative to card
@@ -49,24 +60,25 @@ class FacultyList extends StatelessWidget {
       cardHeight = ResponsiveHelper.facultyCardHeight(context);
       photoSize = ResponsiveHelper.facultyPhotoSize(context);
     }
-    final listHeight = cardHeight + 12;
+    final scaler = MediaQuery.textScalerOf(context);
+    final nameSize = isTablet ? 18.0 : 12.0;
+    final subjectSize = isTablet ? 15.0 : 11.0;
+    final hasSubjects = faculty.any((m) => facultyCardSubjectLine(m).isNotEmpty);
+    // Top gap + photo + gap + name (1-2 lines) + subject (2 lines) + bottom.
+    final contentHeight = (isTablet ? 20 : 14) +
+        photoSize +
+        (isTablet ? 20 : 8) +
+        scaler.scale(nameSize) * 1.45 * (isTablet ? 2 : 1) +
+        (hasSubjects ? 4 + scaler.scale(subjectSize) * 1.4 * 2 : 0) +
+        (isTablet ? 16 : 10);
+    final fittedCardHeight = contentHeight > cardHeight ? contentHeight : cardHeight;
+    final listHeight = fittedCardHeight + 12;
 
     return Column(
       children: [
-        // Section Header
-        Padding(
-          padding: EdgeInsets.symmetric(horizontal: hPadding),
-          child: Text(
-            'Your Faculty',
-            style: TextStyle(
-              fontFamily: 'Poppins',
-              fontWeight: FontWeight.w600,
-              fontSize: sectionTitleSize,
-              color: textColor,
-            ),
-          ),
-        ),
-        SizedBox(height: isTablet ? 24 : 16),
+        // Section Header (the shared home header style)
+        HomeSectionHeader(title: 'Your Faculty', textColor: textColor, isDark: isDark),
+        SizedBox(height: HomeTokens.headerGap(context)),
 
         // Faculty Cards
         SizedBox(
@@ -94,9 +106,10 @@ class FacultyList extends StatelessWidget {
                       textColor,
                       cardBgColor,
                       cardWidth,
-                      cardHeight,
+                      fittedCardHeight,
                       photoSize,
                       isTablet,
+                      secondaryTextColor,
                     );
                   },
                 ),
@@ -114,11 +127,16 @@ class FacultyList extends StatelessWidget {
     double cardHeight,
     double photoSize,
     bool isTablet,
+    Color secondaryTextColor,
   ) {
     final nameSize = isTablet ? 18.0 : 12.0;
     final photoHeight = photoSize; // Perfect circle
+    final subjectLine = facultyCardSubjectLine(member);
 
-    return Container(
+    return Semantics(
+      label: subjectLine.isEmpty ? member.name : '${member.name}, ${member.subjects.isNotEmpty ? member.subjects.join(', ') : subjectLine}',
+      excludeSemantics: true,
+      child: Container(
       width: cardWidth,
       height: cardHeight,
       margin: EdgeInsets.only(right: isTablet ? 20 : 12),
@@ -219,7 +237,27 @@ class FacultyList extends StatelessWidget {
               overflow: TextOverflow.ellipsis,
             ),
           ),
+
+          // Every subject they teach (or the specialization, older servers)
+          if (subjectLine.isNotEmpty)
+            Padding(
+              padding: EdgeInsets.fromLTRB(isTablet ? 14 : 8, 2, isTablet ? 14 : 8, 0),
+              child: Text(
+                subjectLine,
+                style: TextStyle(
+                  fontFamily: 'Poppins',
+                  fontWeight: FontWeight.w400,
+                  fontSize: isTablet ? 15 : 11,
+                  height: 1.3,
+                  color: secondaryTextColor,
+                ),
+                textAlign: TextAlign.center,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
         ],
+      ),
       ),
     );
   }
@@ -375,18 +413,50 @@ class _FacultyDetailSheet extends StatelessWidget {
 
                       SizedBox(height: isTablet ? 8 : 4),
 
-                      // Specialization
-                      if (faculty.specialization.isNotEmpty)
+                      // Specialization, then every subject they teach as
+                      // chips (one per subject, wrapping on small phones).
+                      if (faculty.specialization.trim().isNotEmpty &&
+                          !faculty.subjects.any((s) =>
+                              s.toLowerCase() == faculty.specialization.trim().toLowerCase()))
                         Text(
-                          faculty.specialization,
+                          faculty.specialization.trim(),
                           style: TextStyle(
                             fontFamily: 'Poppins',
                             fontWeight: FontWeight.w500,
                             fontSize: specSize,
-                            color: AppColors.primaryBlue,
+                            color: isDark ? AppColors.secondaryBlue : AppColors.primaryBlue,
                           ),
                           textAlign: TextAlign.center,
                         ),
+                      if (faculty.subjects.isNotEmpty) ...[
+                        SizedBox(height: isTablet ? 10 : 8),
+                        Wrap(
+                          alignment: WrapAlignment.center,
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (final subject in faculty.subjects)
+                              Container(
+                                padding: EdgeInsets.symmetric(
+                                    horizontal: isTablet ? 14 : 12, vertical: isTablet ? 6 : 5),
+                                decoration: BoxDecoration(
+                                  color: (isDark ? AppColors.secondaryBlue : AppColors.primaryBlue)
+                                      .withValues(alpha: isDark ? 0.18 : 0.08),
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  subject,
+                                  style: TextStyle(
+                                    fontFamily: 'Poppins',
+                                    fontWeight: FontWeight.w500,
+                                    fontSize: isTablet ? 16 : 13,
+                                    color: isDark ? AppColors.secondaryBlue : AppColors.primaryBlue,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
 
                       SizedBox(height: isTablet ? 28 : 20),
 

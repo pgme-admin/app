@@ -6,6 +6,7 @@ import 'package:latlong2/latlong.dart';
 import 'package:pgme/core/services/location_service.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
 
 class MapAddressPickerScreen extends StatefulWidget {
   const MapAddressPickerScreen({super.key});
@@ -93,6 +94,7 @@ class _MapAddressPickerScreenState extends State<MapAddressPickerScreen> {
         _stateController.text = structured['state'] ?? '';
         _pincodeController.text = structured['postcode'] ?? '';
         _isGeocoding = false;
+        _filledFromMap = _buildCombinedAddress();
       });
     } else if (mounted) {
       setState(() => _isGeocoding = false);
@@ -106,6 +108,11 @@ class _MapAddressPickerScreenState extends State<MapAddressPickerScreen> {
       _mapController.move(newCenter, 17.0);
     }
   }
+
+  /// The address as the map last filled it in; what differs was typed.
+  String _filledFromMap = '';
+
+  bool _hasTypedAddress() => _buildCombinedAddress() != _filledFromMap;
 
   String _buildCombinedAddress() {
     final parts = <String>[
@@ -133,7 +140,19 @@ class _MapAddressPickerScreenState extends State<MapAddressPickerScreen> {
     final isTablet = ResponsiveHelper.isTablet(context);
     final screenHeight = MediaQuery.of(context).size.height;
 
-    return Scaffold(
+    // Back asks before dropping an address the student typed (a spot only
+    // picked on the map fills the fields by itself and does not count).
+    return UnsavedChangesGuard(
+      hasChanges: _hasTypedAddress,
+      listenable: Listenable.merge([
+        _houseController,
+        _roadController,
+        _landmarkController,
+        _cityController,
+        _stateController,
+        _pincodeController,
+      ]),
+      child: Scaffold(
       body: _isLoadingLocation
           ? const Center(
               child: Column(
@@ -250,15 +269,13 @@ class _MapAddressPickerScreenState extends State<MapAddressPickerScreen> {
                     ),
                     child: Row(
                       children: [
-                        IconButton(
-                          onPressed: () => context.pop(),
-                          icon: Icon(
-                            Icons.arrow_back,
-                            size: isTablet ? 28 : 24,
-                            color: Colors.black87,
-                          ),
+                        // 8 more than the bar's 8: 16 from the edge, as on
+                        // every screen; 48 tall like the old icon button.
+                        const Padding(
+                          padding: EdgeInsets.only(left: 8),
+                          child: AppBackButton(color: Colors.black87, height: 48),
                         ),
-                        const SizedBox(width: 4),
+                        const SizedBox(width: 12),
                         Text(
                           'Pick your location',
                           style: TextStyle(
@@ -309,6 +326,7 @@ class _MapAddressPickerScreenState extends State<MapAddressPickerScreen> {
                       ),
                       child: ListView(
                         controller: scrollController,
+                        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                         padding: EdgeInsets.symmetric(
                           horizontal: isTablet ? 28 : 20,
                           vertical: 12,
@@ -404,6 +422,7 @@ class _MapAddressPickerScreenState extends State<MapAddressPickerScreen> {
                 ),
               ],
             ),
+    ),
     );
   }
 
@@ -418,6 +437,9 @@ class _MapAddressPickerScreenState extends State<MapAddressPickerScreen> {
       child: TextField(
         controller: controller,
         keyboardType: keyboardType,
+        // iOS number pads have no return key: without this the Pincode
+        // keyboard could not be closed and covered "Confirm Location".
+        onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(),
         style: TextStyle(
           fontFamily: 'Poppins',
           fontSize: isTablet ? 15 : 13,

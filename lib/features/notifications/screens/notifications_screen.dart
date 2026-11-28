@@ -7,7 +7,13 @@ import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/models/notification_model.dart';
 import 'package:pgme/features/notifications/providers/notification_provider.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
+import 'package:pgme/core/utils/display_format.dart';
+import 'package:pgme/core/widgets/skeletons.dart';
+import 'package:pgme/core/widgets/state_views.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
 
+/// "5 minutes ago" up to a week, then the date ("12 Mar 2026", IST), so an
+/// older notice says exactly when it came.
 String _formatTimeAgo(DateTime dateTime) {
   final now = DateTime.now();
   final difference = now.difference(dateTime);
@@ -23,15 +29,8 @@ String _formatTimeAgo(DateTime dateTime) {
   } else if (difference.inDays < 7) {
     final days = difference.inDays;
     return '$days ${days == 1 ? 'day' : 'days'} ago';
-  } else if (difference.inDays < 30) {
-    final weeks = (difference.inDays / 7).floor();
-    return '$weeks ${weeks == 1 ? 'week' : 'weeks'} ago';
-  } else if (difference.inDays < 365) {
-    final months = (difference.inDays / 30).floor();
-    return '$months ${months == 1 ? 'month' : 'months'} ago';
   } else {
-    final years = (difference.inDays / 365).floor();
-    return '$years ${years == 1 ? 'year' : 'years'} ago';
+    return formatIstDate(dateTime);
   }
 }
 
@@ -87,10 +86,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
       appBar: AppBar(
         backgroundColor: backgroundColor,
         elevation: 0,
-        leading: IconButton(
-          icon: Icon(Icons.arrow_back, color: textColor),
-          onPressed: () => context.pop(),
-        ),
+        leading: AppBackButton(color: textColor),
         title: Text(
           'Notifications',
           style: TextStyle(
@@ -104,19 +100,30 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
       ),
       body: Consumer<NotificationProvider>(
         builder: (context, provider, _) {
-          if (provider.isLoading) {
-            return const Center(child: CircularProgressIndicator());
+          final hasItems = provider.notifications.isNotEmpty;
+          // Rows shaped like the tiles while the first page loads. A reload
+          // with notifications already here keeps them on screen.
+          if (provider.isLoading && !hasItems) {
+            return SkeletonRowList(
+              circleLeading: true,
+              leadingSize: isTablet ? 56 : 44,
+              padding: EdgeInsets.symmetric(
+                horizontal: isTablet ? 24 : 16,
+                vertical: isTablet ? 16 : 12,
+              ),
+              spacing: isTablet ? 28 : 24,
+            );
           }
 
-          if (provider.error != null) {
+          if (provider.error != null && !hasItems) {
             return _buildErrorState(provider, textColor, secondaryTextColor, isTablet);
           }
 
-          if (provider.notifications.isEmpty) {
-            return _buildEmptyState(secondaryTextColor, isTablet);
+          if (!hasItems) {
+            return _buildEmptyState(provider, secondaryTextColor, isTablet);
           }
 
-          return RefreshIndicator(
+          final list = RefreshIndicator(
             onRefresh: provider.refresh,
             child: Center(
               child: ConstrainedBox(
@@ -151,6 +158,20 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
               ),
             ),
           );
+          if (provider.error == null) return list;
+          // A refresh failed: the list stays, with the reason and a Retry.
+          return Column(
+            children: [
+              Padding(
+                padding: EdgeInsets.fromLTRB(isTablet ? 24 : 16, 4, isTablet ? 24 : 16, 4),
+                child: RefreshFailedBanner(
+                  message: friendlyErrorMessage(provider.error),
+                  onRetry: provider.refresh,
+                ),
+              ),
+              Expanded(child: list),
+            ],
+          );
         },
       ),
     );
@@ -162,103 +183,26 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     Color secondaryTextColor,
     bool isTablet,
   ) {
-    return Center(
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxWidth: ResponsiveHelper.getMaxContentWidth(context),
-        ),
-        child: Padding(
-          padding: EdgeInsets.all(isTablet ? 48 : 32),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(
-                Icons.error_outline,
-                size: isTablet ? 80 : 64,
-                color: secondaryTextColor,
-              ),
-              SizedBox(height: isTablet ? 20 : 16),
-              Text(
-                'Failed to load notifications',
-                style: TextStyle(
-                  fontFamily: 'Poppins',
-                  fontWeight: FontWeight.w600,
-                  fontSize: isTablet ? 22 : 18,
-                  color: textColor,
-                ),
-              ),
-              SizedBox(height: isTablet ? 10 : 8),
-              Text(
-                provider.error ?? 'Unknown error',
-                style: TextStyle(
-                  fontFamily: 'Poppins',
-                  fontSize: isTablet ? 17 : 14,
-                  color: secondaryTextColor,
-                ),
-                textAlign: TextAlign.center,
-              ),
-              SizedBox(height: isTablet ? 30 : 24),
-              ElevatedButton(
-                onPressed: () => provider.loadNotifications(),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppColors.primaryBlue,
-                  foregroundColor: Colors.white,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(isTablet ? 16 : 12),
-                  ),
-                ),
-                child: Text(
-                  'Retry',
-                  style: TextStyle(
-                    fontSize: isTablet ? 17 : 14,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
+    return AppErrorState(
+      title: 'Failed to load notifications',
+      message: friendlyErrorMessage(provider.error),
+      onRetry: () => provider.loadNotifications(),
     );
   }
 
-  Widget _buildEmptyState(Color secondaryTextColor, bool isTablet) {
-    return Center(
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxWidth: ResponsiveHelper.getMaxContentWidth(context),
-        ),
-        child: Padding(
-          padding: EdgeInsets.all(isTablet ? 48 : 32),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(
-                Icons.notifications_none_outlined,
-                size: isTablet ? 100 : 80,
-                color: secondaryTextColor,
-              ),
-              SizedBox(height: isTablet ? 20 : 16),
-              Text(
-                'No notifications yet',
-                style: TextStyle(
-                  fontFamily: 'Poppins',
-                  fontWeight: FontWeight.w600,
-                  fontSize: isTablet ? 22 : 18,
-                  color: secondaryTextColor,
-                ),
-              ),
-              SizedBox(height: isTablet ? 10 : 8),
-              Text(
-                'You\'ll see your notifications here',
-                style: TextStyle(
-                  fontFamily: 'Poppins',
-                  fontSize: isTablet ? 17 : 14,
-                  color: secondaryTextColor,
-                ),
-              ),
-            ],
-          ),
-        ),
+  /// Pull down still refreshes an empty list.
+  Widget _buildEmptyState(
+    NotificationProvider provider,
+    Color secondaryTextColor,
+    bool isTablet,
+  ) {
+    return RefreshIndicator(
+      onRefresh: provider.refresh,
+      child: const AppEmptyState(
+        icon: Icons.notifications_none_outlined,
+        title: 'No notifications yet',
+        message: "You'll see your notifications here",
+        scrollable: true,
       ),
     );
   }

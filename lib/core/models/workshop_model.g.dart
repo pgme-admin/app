@@ -47,6 +47,10 @@ WorkshopFacultyModel _$WorkshopFacultyModelFromJson(
       name: json['name'] as String,
       photoUrl: json['photo_url'] as String?,
       specialization: json['specialization'] as String?,
+      subjects: (json['subjects'] as List<dynamic>?)
+              ?.map((e) => e as String)
+              .toList() ??
+          [],
       bio: json['bio'] as String?,
       qualifications: json['qualifications'] as String?,
       experienceYears: (json['experience_years'] as num?)?.toInt(),
@@ -59,6 +63,7 @@ Map<String, dynamic> _$WorkshopFacultyModelToJson(
       'name': instance.name,
       'photo_url': instance.photoUrl,
       'specialization': instance.specialization,
+      'subjects': instance.subjects,
       'bio': instance.bio,
       'qualifications': instance.qualifications,
       'experience_years': instance.experienceYears,

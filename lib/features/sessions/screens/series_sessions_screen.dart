@@ -1,12 +1,18 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
+import 'package:pgme/features/home/widgets/live_class_banner.dart' show SessionAccessChip;
 import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/models/live_session_model.dart';
 import 'package:pgme/core/services/dashboard_service.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
-import 'package:pgme/core/widgets/live_label.dart';
+import 'package:pgme/core/widgets/skeletons.dart';
+import 'package:pgme/core/widgets/state_views.dart';
+import 'package:pgme/core/widgets/tappable.dart';
+import 'package:pgme/features/sessions/server_clock.dart';
+import 'package:pgme/features/sessions/session_schedule.dart';
+import 'package:pgme/features/sessions/widgets/session_timing_widgets.dart';
 
 class SeriesSessionsScreen extends StatefulWidget {
   final String seriesId;
@@ -25,6 +31,7 @@ class SeriesSessionsScreen extends StatefulWidget {
 class _SeriesSessionsScreenState extends State<SeriesSessionsScreen> {
   final DashboardService _dashboardService = DashboardService();
   List<LiveSessionModel> _sessions = [];
+  DateTime? _fetchedAt;
   bool _isLoading = true;
   String? _error;
 
@@ -35,8 +42,11 @@ class _SeriesSessionsScreenState extends State<SeriesSessionsScreen> {
   }
 
   Future<void> _loadSessions() async {
+    // Pull to refresh keeps the list on screen; only the first load (or a
+    // retry from the error state) shows the placeholder.
+    final isRefresh = _sessions.isNotEmpty;
     setState(() {
-      _isLoading = true;
+      if (!isRefresh) _isLoading = true;
       _error = null;
     });
 
@@ -46,58 +56,23 @@ class _SeriesSessionsScreenState extends State<SeriesSessionsScreen> {
       if (mounted) {
         setState(() {
           _sessions = sessions;
+          _fetchedAt = ServerClock.now();
           _isLoading = false;
         });
       }
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          _error = e.toString();
-          _isLoading = false;
-        });
+      if (!mounted) return;
+      if (isRefresh) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(friendlyErrorMessage(e)),
+          action: SnackBarAction(label: 'Retry', onPressed: _loadSessions),
+        ));
+        return;
       }
-    }
-  }
-
-  String _formatDateTime(String isoString) {
-    try {
-      final dateTime = DateTime.parse(isoString).toLocal();
-      final months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-      final hour = dateTime.hour > 12 ? dateTime.hour - 12 : dateTime.hour;
-      final period = dateTime.hour >= 12 ? 'PM' : 'AM';
-      return '${dateTime.day} ${months[dateTime.month - 1]} ${dateTime.year}, ${hour == 0 ? 12 : hour}:${dateTime.minute.toString().padLeft(2, '0')} $period';
-    } catch (e) {
-      return isoString;
-    }
-  }
-
-  String _getStatusLabel(String status) {
-    switch (status) {
-      case 'scheduled':
-        return 'Upcoming';
-      case 'live':
-        return 'Live Now';
-      case 'completed':
-        return 'Completed';
-      case 'cancelled':
-        return 'Cancelled';
-      default:
-        return status;
-    }
-  }
-
-  Color _getStatusColor(String status, bool isDark) {
-    switch (status) {
-      case 'scheduled':
-        return isDark ? const Color(0xFF00BEFA) : const Color(0xFF2470E4);
-      case 'live':
-        return Colors.green;
-      case 'completed':
-        return isDark ? AppColors.darkTextSecondary : AppColors.textSecondary;
-      case 'cancelled':
-        return AppColors.error;
-      default:
-        return isDark ? AppColors.darkTextSecondary : AppColors.textSecondary;
+      setState(() {
+        _error = friendlyErrorMessage(e);
+        _isLoading = false;
+      });
     }
   }
 
@@ -124,14 +99,7 @@ class _SeriesSessionsScreenState extends State<SeriesSessionsScreen> {
             padding: EdgeInsets.only(top: topPadding + 12, left: hPadding, right: hPadding),
             child: Row(
               children: [
-                GestureDetector(
-                  onTap: () => context.pop(),
-                  child: Icon(
-                    Icons.arrow_back,
-                    size: isTablet ? 30 : 24,
-                    color: textColor,
-                  ),
-                ),
+                AppBackButton(color: textColor),
                 const SizedBox(width: 16),
                 Expanded(
                   child: Text(
@@ -173,68 +141,23 @@ class _SeriesSessionsScreenState extends State<SeriesSessionsScreen> {
           // Content
           Expanded(
             child: _isLoading
-                ? Center(
-                    child: CircularProgressIndicator(color: iconColor),
+                ? SkeletonCardList(
+                    padding: EdgeInsets.fromLTRB(hPadding, 0, hPadding, 16),
                   )
                 : _error != null
-                    ? Center(
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(Icons.error_outline, size: 48, color: secondaryTextColor),
-                            const SizedBox(height: 16),
-                            Text(
-                              'Failed to load sessions',
-                              style: TextStyle(
-                                fontFamily: 'Poppins',
-                                fontSize: isTablet ? 20 : 16,
-                                color: textColor,
-                              ),
-                            ),
-                            const SizedBox(height: 8),
-                            Text(
-                              _error!.replaceAll('Exception: ', ''),
-                              style: TextStyle(
-                                fontFamily: 'Poppins',
-                                fontSize: isTablet ? 15 : 12,
-                                color: secondaryTextColor,
-                              ),
-                              textAlign: TextAlign.center,
-                            ),
-                            const SizedBox(height: 16),
-                            ElevatedButton(
-                              onPressed: _loadSessions,
-                              style: ElevatedButton.styleFrom(backgroundColor: iconColor),
-                              child: const Text('Retry'),
-                            ),
-                          ],
-                        ),
+                    ? AppErrorState(
+                        title: 'Failed to load sessions',
+                        message: _error!,
+                        onRetry: _loadSessions,
                       )
                     : _sessions.isEmpty
-                        ? Center(
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Icon(Icons.videocam_off_outlined, size: 48, color: secondaryTextColor),
-                                const SizedBox(height: 16),
-                                Text(
-                                  'No live sessions available',
-                                  style: TextStyle(
-                                    fontFamily: 'Poppins',
-                                    fontSize: isTablet ? 20 : 16,
-                                    color: textColor,
-                                  ),
-                                ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  'Check back later for upcoming sessions',
-                                  style: TextStyle(
-                                    fontFamily: 'Poppins',
-                                    fontSize: isTablet ? 17 : 14,
-                                    color: secondaryTextColor,
-                                  ),
-                                ),
-                              ],
+                        ? RefreshIndicator(
+                            onRefresh: _loadSessions,
+                            child: const AppEmptyState(
+                              icon: Icons.videocam_off_outlined,
+                              title: 'No live sessions available',
+                              message: 'Check back later for upcoming sessions',
+                              scrollable: true,
                             ),
                           )
                         : RefreshIndicator(
@@ -275,14 +198,44 @@ class _SeriesSessionsScreenState extends State<SeriesSessionsScreen> {
     required Color cardBgColor,
     required Color iconColor,
   }) {
-    final isTablet = ResponsiveHelper.isTablet(context);
-    final statusColor = _getStatusColor(session.status, isDark);
+    // One state function for every session screen: the beam only while the
+    // server says live, times in IST, a weekly session's schedule and class
+    // count, the class length in hours. Rebuilds itself at each boundary.
+    return SessionTimingBuilder(
+      session: session,
+      fetchedAt: _fetchedAt,
+      builder: (context, timing) => _buildSessionCardBody(
+        session,
+        timing,
+        isDark: isDark,
+        textColor: textColor,
+        secondaryTextColor: secondaryTextColor,
+        cardBgColor: cardBgColor,
+        iconColor: iconColor,
+      ),
+    );
+  }
 
-    return GestureDetector(
+  Widget _buildSessionCardBody(
+    LiveSessionModel session,
+    SessionTiming timing, {
+    required bool isDark,
+    required Color textColor,
+    required Color secondaryTextColor,
+    required Color cardBgColor,
+    required Color iconColor,
+  }) {
+    final isTablet = ResponsiveHelper.isTablet(context);
+    final scheduleText = timing.scheduleText;
+    final classCount = timing.classCountText;
+    final duration = timing.durationText;
+
+    return Tappable(
       onTap: () {
         // Navigate to session details
         context.push('/session/${session.sessionId}');
       },
+      pressedOpacity: 0.8,
       child: Container(
         margin: const EdgeInsets.only(bottom: 16),
         decoration: BoxDecoration(
@@ -340,32 +293,21 @@ class _SeriesSessionsScreenState extends State<SeriesSessionsScreen> {
                             ),
                           ),
                   ),
-                  // Status badge
+                  if (session.hasAccessRule)
+                    Positioned(
+                      top: 12,
+                      right: 12,
+                      child: SessionAccessChip(session: session, fontSize: isTablet ? 12 : 10, isTablet: isTablet),
+                    ),
+                  // Status badge: the beam only while the server says live
                   Positioned(
                     top: 12,
                     left: 12,
-                    child: (session.status == 'live' || session.status == 'scheduled')
-                        ? LiveLabel(
-                            isLive: session.status == 'live',
-                            fontSize: isTablet ? 13 : 11,
-                            borderRadius: 12,
-                          )
-                        : Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                            decoration: BoxDecoration(
-                              color: statusColor,
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Text(
-                              _getStatusLabel(session.status),
-                              style: TextStyle(
-                                fontFamily: 'Poppins',
-                                fontSize: isTablet ? 14 : 11,
-                                fontWeight: FontWeight.w500,
-                                color: Colors.white,
-                              ),
-                            ),
-                          ),
+                    child: SessionStatusBadge(
+                      timing: timing,
+                      fontSize: isTablet ? 13 : 11,
+                      borderRadius: 12,
+                    ),
                   ),
                 ],
               ),
@@ -401,38 +343,44 @@ class _SeriesSessionsScreenState extends State<SeriesSessionsScreen> {
                         color: iconColor,
                       ),
                       const SizedBox(width: 6),
-                      Text(
-                        _formatDateTime(session.scheduledStartTime),
-                        style: TextStyle(
-                          fontFamily: 'Poppins',
-                          fontSize: isTablet ? 15 : 12,
-                          color: secondaryTextColor,
+                      Flexible(
+                        child: Text(
+                          timing.cardLine,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontFamily: 'Poppins',
+                            fontSize: isTablet ? 15 : 12,
+                            color: timing.showsLiveBeam ? const Color(0xFFE53935) : secondaryTextColor,
+                            fontWeight: timing.showsLiveBeam ? FontWeight.w600 : FontWeight.w400,
+                          ),
                         ),
                       ),
                     ],
                   ),
 
-                  const SizedBox(height: 6),
+                  // Weekly: "Every Wednesday, 7:00 PM to 9:00 PM IST", with
+                  // the overtime note under it.
+                  if (scheduleText != null) ...[
+                    const SizedBox(height: 6),
+                    _infoRow(Icons.repeat, scheduleText, iconColor, secondaryTextColor, isTablet,
+                        secondary: timing.overtimeText),
+                  ],
 
-                  // Duration
-                  Row(
-                    children: [
-                      Icon(
-                        Icons.access_time,
-                        size: isTablet ? 18 : 14,
-                        color: iconColor,
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        '${session.durationMinutes} mins',
-                        style: TextStyle(
-                          fontFamily: 'Poppins',
-                          fontSize: isTablet ? 15 : 12,
-                          color: secondaryTextColor,
-                        ),
-                      ),
-                    ],
-                  ),
+                  // Class length ("2 hours"), and "Class 3 of 9"
+                  if (duration.isNotEmpty || classCount != null) ...[
+                    const SizedBox(height: 6),
+                    _infoRow(
+                      Icons.access_time,
+                      [
+                        if (duration.isNotEmpty) timing.isRepeating ? '$duration a class' : duration,
+                        if (classCount != null) classCount,
+                      ].join(' · '),
+                      iconColor,
+                      secondaryTextColor,
+                      isTablet,
+                    ),
+                  ],
 
                   if (session.facultyName != null) ...[
                     const SizedBox(height: 12),
@@ -474,6 +422,43 @@ class _SeriesSessionsScreenState extends State<SeriesSessionsScreen> {
           ],
         ),
       ),
+    );
+  }
+
+  Widget _infoRow(IconData icon, String text, Color iconColor, Color textColor, bool isTablet, {String? secondary}) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: Icon(icon, size: isTablet ? 18 : 14, color: iconColor),
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                text,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontFamily: 'Poppins', fontSize: isTablet ? 15 : 12, color: textColor),
+              ),
+              if (secondary != null)
+                Text(
+                  secondary,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontFamily: 'Poppins',
+                    fontSize: isTablet ? 13 : 11,
+                    color: textColor.withValues(alpha: 0.8),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

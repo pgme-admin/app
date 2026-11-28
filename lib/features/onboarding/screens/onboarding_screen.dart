@@ -317,10 +317,16 @@ class _OnboardingPage extends StatelessWidget {
             ),
           ),
 
-          // Text content
+          // Text content. Scrolls when a small phone with large system
+          // text cannot fit it, instead of running under the button.
           Expanded(
             flex: isTablet ? 3 : 4,
-            child: Column(
+            child: LayoutBuilder(
+              builder: (context, constraints) => SingleChildScrollView(
+                physics: const ClampingScrollPhysics(),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                  child: Column(
               mainAxisAlignment: isTablet ? MainAxisAlignment.center : MainAxisAlignment.start,
               children: [
                 if (!isTablet) SizedBox(height: titleTopGap),
@@ -360,6 +366,9 @@ class _OnboardingPage extends StatelessWidget {
                   ),
                 ),
               ],
+                  ),
+                ),
+              ),
             ),
           ),
         ],

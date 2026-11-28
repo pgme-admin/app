@@ -8,8 +8,9 @@ import 'package:pgme/core_ios/services/dashboard_service.dart';
 import 'package:pgme/features_ios/home/providers/dashboard_provider.dart';
 import 'package:pgme/core_ios/utils/responsive_helper.dart';
 import 'package:pgme/core_ios/utils/web_store_launcher.dart';
-import 'package:pgme/features_ios/purchase/widgets/tier_change_sheet.dart';
-import 'package:pgme/core_ios/widgets/app_dialog.dart';
+import 'package:pgme/core/utils/package_type_slug.dart';
+import 'package:pgme/core/utils/purchase_display.dart';
+import 'package:pgme/features_ios/purchase/widgets/purchase_states.dart';
 import 'package:flutter_widget_from_html_core/flutter_widget_from_html_core.dart';
 
 class PackageAccessScreen extends StatefulWidget {
@@ -31,6 +32,15 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
   int _selectedTierIndex = 0;
   final DashboardService _dashboardService = DashboardService();
 
+  /// The package asked for is not in the store (any more, or for this
+  /// student): say so rather than show a different package.
+  bool _unavailable = false;
+
+  /// Set when this screen sends the student to the web store. The shared
+  /// "awaiting purchase" flag is consumed by the home shell first, so this
+  /// screen remembers on its own and reloads when the student comes back.
+  bool _sentToWebStore = false;
+
   @override
   void initState() {
     super.initState();
@@ -48,7 +58,8 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     super.didChangeAppLifecycleState(state);
     if (state == AppLifecycleState.resumed &&
-        WebStoreLauncher.awaitingExternalPurchase) {
+        (_sentToWebStore || WebStoreLauncher.awaitingExternalPurchase)) {
+      _sentToWebStore = false;
       WebStoreLauncher.clearAwaitingPurchase();
       _loadPackageData();
       // Refresh the dashboard so the home screen shows the new purchase
@@ -60,8 +71,10 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
   }
 
   Future<void> _loadPackageData() async {
-    if (widget.packageId == null && widget.packageType == null) {
-      // If no packageId or packageType provided, try to get the first package from dashboard
+    if (widget.packageId == null && widget.packageType == null && _package == null) {
+      // No packageId or packageType: show the first package of the home list
+      // at once, then confirm it from the server below (the home list can be
+      // older than a purchase on the web store or an admin reset).
       final dashboardProvider = context.read<DashboardProvider>();
       if (dashboardProvider.packages.isNotEmpty) {
         setState(() {
@@ -69,13 +82,16 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
           _selectedTierIndex = 0;
           _isLoading = false;
         });
-        return;
       }
     }
 
+    // A refresh keeps the page on screen; only the first load shows the
+    // skeleton, and a failed refresh keeps what was there.
+    final hadPackage = _package != null;
     setState(() {
-      _isLoading = true;
+      _isLoading = !hadPackage;
       _error = null;
+      _unavailable = false;
     });
 
     try {
@@ -83,61 +99,64 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
       final dashboardProvider = context.read<DashboardProvider>();
       final primarySubjectId = dashboardProvider.primarySubject?.subjectId;
 
-      // Load packages filtered by subject when looking up by type
+      // Load packages filtered by subject when looking up by type. Always
+      // from the server: ownership may have changed since the last visit (a
+      // purchase on the web store, a refund, an admin reset).
       final packages = await _dashboardService.getPackages(
         subjectId: widget.packageId == null ? primarySubjectId : null,
+        forceRefresh: true,
       );
 
       if (mounted) {
         PackageModel? foundPackage;
         if (widget.packageId != null) {
-          // Find by packageId
-          foundPackage = packages.firstWhere(
-            (p) => p.packageId == widget.packageId,
-            orElse: () => packages.isNotEmpty ? packages.first : throw Exception('No packages available'),
-          );
+          // Find by packageId. A link can name a package that is gone or
+          // hidden: say so rather than show another one.
+          foundPackage = packages.where((p) => p.packageId == widget.packageId).firstOrNull;
+          if (foundPackage == null) {
+            setState(() {
+              _unavailable = true;
+              _isLoading = false;
+            });
+            return;
+          }
         } else if (widget.packageType != null) {
-          // Find by packageType (Theory or Practical) within the subject-filtered results
+          // Find by packageType (Theory or Practical) within the subject-filtered
+          // results, on the stable slug so a renamed type still matches.
+          final wanted = PackageTypeSlug.derive(widget.packageType);
           foundPackage = packages.firstWhere(
-            (p) => p.type?.toLowerCase() == widget.packageType!.toLowerCase(),
+            (p) => p.typeSlug == wanted,
             orElse: () => packages.isNotEmpty ? packages.first : throw Exception('No packages available'),
           );
         } else if (packages.isNotEmpty) {
           foundPackage = packages.first;
         }
 
+        final keepPlan = hadPackage && _package?.packageId == foundPackage?.packageId;
         setState(() {
           _package = foundPackage;
-          _selectedTierIndex = 0;
+          final count = foundPackage?.tiers?.length ?? 0;
+          _selectedTierIndex = keepPlan && count > 0 ? _selectedTierIndex.clamp(0, count - 1) : 0;
           _isLoading = false;
         });
       }
     } catch (e) {
       if (mounted) {
         setState(() {
-          _error = e.toString();
+          _error = hadPackage ? null : e.toString();
           _isLoading = false;
         });
+        if (hadPackage) {
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            const SnackBar(content: Text('Could not refresh. Showing the last loaded details.')),
+          );
+        }
       }
     }
   }
 
-  String _formatPrice(int price) {
-    return '';
-  }
-
-  String _formatDuration(int? days) {
-    if (days == null) return '';
-    if (days >= 365) {
-      final years = days ~/ 365;
-      return '$years ${years == 1 ? 'year' : 'years'}';
-    } else if (days >= 30) {
-      final months = days ~/ 30;
-      return '$months ${months == 1 ? 'month' : 'months'}';
-    } else {
-      return '$days ${days == 1 ? 'day' : 'days'}';
-    }
-  }
+  /// "6 months or 12 months" style plan lengths; the iOS app shows no prices.
+  String _formatDuration(int? days) => formatPlanDuration(days);
 
   int _calculateDiscount(int price, int? originalPrice) {
     if (originalPrice == null || originalPrice <= price) return 0;
@@ -147,6 +166,7 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
   void _showPaymentPopup() async {
     if (_package == null) return;
 
+    _sentToWebStore = true;
     WebStoreLauncher.openProductPage(
       context,
       productType: 'packages',
@@ -154,29 +174,60 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
     );
   }
 
-  void _showError(String message) {
-    if (!mounted) return;
-    showAppDialog(context, message: message.replaceAll('Exception: ', ''), type: AppDialogType.info);
-  }
-
-  void _showInfo(String message) {
-    if (!mounted) return;
-    showAppDialog(context, message: message, type: AppDialogType.info);
-  }
-
-  void _showUpgradeSheet(PackageModel package) async {
-    final currentIdx = package.currentTier?.tierIndex ?? package.currentTierIndex;
-    if (currentIdx == null) return;
-
-    final result = await showTierChangeSheet(
-      context,
-      package: package,
-      currentTierIndex: currentIdx,
-    );
-
-    if (result == true && mounted) {
-      _loadPackageData();
+  void _leave() {
+    if (context.canPop()) {
+      context.pop();
+    } else {
+      context.go('/home');
     }
+  }
+
+  Widget _buildBackButton(Color surfaceColor, Color borderColor, Color textColor, bool isTablet) {
+    return Semantics(
+      button: true,
+      label: 'Back',
+      child: GestureDetector(
+        onTap: _leave,
+        child: Container(
+          width: isTablet ? 54 : 44,
+          height: isTablet ? 54 : 44,
+          decoration: BoxDecoration(
+            color: surfaceColor,
+            borderRadius: BorderRadius.circular(isTablet ? 16 : 12),
+            border: Border.all(color: borderColor, width: 1),
+          ),
+          child: Center(
+            child: Icon(Icons.arrow_back_ios_new, size: isTablet ? 22 : 18, color: textColor),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Error, unavailable and empty states keep the back button on top.
+  Widget _buildStateScaffold({
+    required Color backgroundColor,
+    required Color surfaceColor,
+    required Color borderColor,
+    required Color textColor,
+    required double topPadding,
+    required double hPadding,
+    required bool isTablet,
+    required Widget child,
+  }) {
+    return Scaffold(
+      backgroundColor: backgroundColor,
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: EdgeInsets.only(top: topPadding + (isTablet ? 20 : 16), left: hPadding, right: hPadding),
+            child: _buildBackButton(surfaceColor, borderColor, textColor, isTablet),
+          ),
+          Expanded(child: child),
+        ],
+      ),
+    );
   }
 
   @override
@@ -204,36 +255,54 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
     if (_isLoading) {
       return Scaffold(
         backgroundColor: backgroundColor,
-        body: Center(
-          child: CircularProgressIndicator(color: iconColor),
+        body: PackageDetailSkeleton(
+          isDark: isDark,
+          isTablet: isTablet,
+          topPadding: topPadding,
+          hPadding: hPadding,
+        ),
+      );
+    }
+
+    if (_unavailable) {
+      return _buildStateScaffold(
+        backgroundColor: backgroundColor,
+        surfaceColor: surfaceColor,
+        borderColor: borderColor,
+        textColor: textColor,
+        topPadding: topPadding,
+        hPadding: hPadding,
+        isTablet: isTablet,
+        child: PurchaseStateMessage(
+          icon: Icons.inventory_2_outlined,
+          title: 'This package is not available',
+          message: 'It may have been replaced or is no longer offered.',
+          actionLabel: 'See all packages',
+          onAction: () => context.pushReplacement('/all-packages'),
+          isDark: isDark,
+          isTablet: isTablet,
         ),
       );
     }
 
     if (_error != null || _package == null) {
-      return Scaffold(
+      return _buildStateScaffold(
         backgroundColor: backgroundColor,
-        body: Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.error_outline, size: isTablet ? 60 : 48, color: secondaryTextColor),
-              SizedBox(height: isTablet ? 20 : 16),
-              Text(
-                'Failed to load package',
-                style: TextStyle(
-                  fontFamily: 'Poppins',
-                  fontSize: isTablet ? 20 : 16,
-                  color: textColor,
-                ),
-              ),
-              SizedBox(height: isTablet ? 20 : 16),
-              ElevatedButton(
-                onPressed: _loadPackageData,
-                style: ElevatedButton.styleFrom(backgroundColor: iconColor),
-                child: const Text('Retry'),
-              ),
-            ],
+        surfaceColor: surfaceColor,
+        borderColor: borderColor,
+        textColor: textColor,
+        topPadding: topPadding,
+        hPadding: hPadding,
+        isTablet: isTablet,
+        child: RefreshIndicator(
+          onRefresh: _loadPackageData,
+          child: PurchaseStateMessage(
+            icon: Icons.wifi_off_rounded,
+            title: 'Could not load this package',
+            message: 'Check your connection and try again.',
+            onAction: _loadPackageData,
+            isDark: isDark,
+            isTablet: isTablet,
           ),
         ),
       );
@@ -241,75 +310,9 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
 
     final package = _package!;
 
-    // Show revoked state
-    if (package.accessRevoked) {
-      return Scaffold(
-        backgroundColor: backgroundColor,
-        body: Center(
-          child: Padding(
-            padding: EdgeInsets.symmetric(horizontal: hPadding + 16),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Container(
-                  width: isTablet ? 100 : 80,
-                  height: isTablet ? 100 : 80,
-                  decoration: BoxDecoration(
-                    color: const Color(0xFFE53935).withValues(alpha: 0.1),
-                    shape: BoxShape.circle,
-                  ),
-                  child: Icon(
-                    Icons.block,
-                    size: isTablet ? 50 : 40,
-                    color: const Color(0xFFE53935),
-                  ),
-                ),
-                SizedBox(height: isTablet ? 28 : 24),
-                Text(
-                  'Access Revoked',
-                  style: TextStyle(
-                    fontFamily: 'Poppins',
-                    fontSize: isTablet ? 26 : 22,
-                    fontWeight: FontWeight.w600,
-                    color: textColor,
-                  ),
-                ),
-                SizedBox(height: isTablet ? 14 : 12),
-                Text(
-                  'Your access to this package has been revoked.\nPlease contact support for assistance.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    fontFamily: 'Poppins',
-                    fontSize: isTablet ? 17 : 14,
-                    fontWeight: FontWeight.w400,
-                    color: secondaryTextColor,
-                    height: 1.5,
-                  ),
-                ),
-                SizedBox(height: isTablet ? 36 : 32),
-                ElevatedButton(
-                  onPressed: () => context.pop(),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: buttonColor,
-                    padding: EdgeInsets.symmetric(horizontal: isTablet ? 40 : 32, vertical: isTablet ? 16 : 14),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                  ),
-                  child: Text(
-                    'Go Back',
-                    style: TextStyle(
-                      fontFamily: 'Poppins',
-                      fontSize: isTablet ? 18 : 15,
-                      fontWeight: FontWeight.w600,
-                      color: Colors.white,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
-    }
+    // A package whose earlier access ended (refund, dispute, admin action)
+    // is shown exactly like one never bought: Learn More to the web store,
+    // content locked, and one quiet line about the earlier access.
 
     final hasTiers = package.hasTiers && package.tiers != null && package.tiers!.isNotEmpty;
     final selectedTier = hasTiers ? package.tiers![_selectedTierIndex] : null;
@@ -340,33 +343,19 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
                       padding: EdgeInsets.only(top: topPadding + (isTablet ? 20 : 16), left: hPadding, right: hPadding),
                       child: Row(
                         children: [
-                          GestureDetector(
-                            onTap: () => context.pop(),
-                            child: Container(
-                              width: isTablet ? 54 : 44,
-                              height: isTablet ? 54 : 44,
-                              decoration: BoxDecoration(
-                                color: surfaceColor,
-                                borderRadius: BorderRadius.circular(isTablet ? 16 : 12),
-                                border: Border.all(color: borderColor, width: 1),
-                              ),
-                              child: Center(
-                                child: Icon(
-                                  Icons.arrow_back_ios_new,
-                                  size: isTablet ? 22 : 18,
-                                  color: textColor,
-                                ),
-                              ),
-                            ),
-                          ),
+                          _buildBackButton(surfaceColor, borderColor, textColor, isTablet),
                           SizedBox(width: isTablet ? 20 : 16),
-                          Text(
-                            'Course Details',
-                            style: TextStyle(
-                              fontFamily: 'Poppins',
-                              fontSize: isTablet ? 25 : 20,
-                              fontWeight: FontWeight.w600,
-                              color: textColor,
+                          Expanded(
+                            child: Text(
+                              'Course Details',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontFamily: 'Poppins',
+                                fontSize: isTablet ? 25 : 20,
+                                fontWeight: FontWeight.w600,
+                                color: textColor,
+                              ),
                             ),
                           ),
                         ],
@@ -380,7 +369,7 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
                       padding: EdgeInsets.symmetric(horizontal: hPadding),
                       child: Container(
                         width: double.infinity,
-                        height: isTablet ? 225 : 180,
+                        height: (isTablet ? 225 : 180) * MediaQuery.textScalerOf(context).scale(1).clamp(1.0, 1.5),
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(isTablet ? 26 : 20),
                           gradient: LinearGradient(
@@ -449,12 +438,16 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
                                       if (displayDuration != null) ...[
                                         Icon(Icons.access_time, size: isTablet ? 20 : 16, color: Colors.white70),
                                         SizedBox(width: isTablet ? 8 : 6),
-                                        Text(
-                                          '${_formatDuration(displayDuration)} Access',
-                                          style: TextStyle(
-                                            fontFamily: 'Poppins',
-                                            fontSize: isTablet ? 16 : 13,
-                                            color: Colors.white70,
+                                        Flexible(
+                                          child: Text(
+                                            '${_formatDuration(displayDuration)} Access',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontFamily: 'Poppins',
+                                              fontSize: isTablet ? 16 : 13,
+                                              color: Colors.white70,
+                                            ),
                                           ),
                                         ),
                                       ],
@@ -511,38 +504,36 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   mainAxisAlignment: MainAxisAlignment.center,
+                                  // Plan length first ("6 months"), then the
+                                  // admin's tier name when it says more. No
+                                  // prices in the iOS app.
                                   children: [
                                     Text(
-                                      tier.name,
-                                      style: TextStyle(
-                                        fontFamily: 'Poppins',
-                                        fontSize: isTablet ? 16 : 13,
-                                        fontWeight: FontWeight.w600,
-                                        color: isSelected ? Colors.white : textColor,
-                                      ),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                    SizedBox(height: isTablet ? 6 : 4),
-                                    Text(
-                                      _formatPrice(tier.effectivePrice),
+                                      _formatDuration(tier.durationDays).isNotEmpty
+                                          ? _formatDuration(tier.durationDays)
+                                          : tier.name,
                                       style: TextStyle(
                                         fontFamily: 'Poppins',
                                         fontSize: isTablet ? 18 : 15,
                                         fontWeight: FontWeight.w700,
                                         color: isSelected ? Colors.white : priceColor,
                                       ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
                                     ),
-                                    if ((tier.originalPrice ?? tier.price) > tier.effectivePrice) ...[
-                                      SizedBox(height: isTablet ? 2 : 1),
+                                    if (_formatDuration(tier.durationDays).isNotEmpty &&
+                                        tier.name.trim().toLowerCase() != _formatDuration(tier.durationDays).toLowerCase()) ...[
+                                      SizedBox(height: isTablet ? 6 : 4),
                                       Text(
-                                        _formatPrice(tier.originalPrice ?? tier.price),
+                                        tier.name,
                                         style: TextStyle(
                                           fontFamily: 'Poppins',
-                                          fontSize: isTablet ? 13 : 11,
-                                          color: isSelected ? Colors.white54 : secondaryTextColor,
-                                          decoration: TextDecoration.lineThrough,
+                                          fontSize: isTablet ? 14 : 12,
+                                          fontWeight: FontWeight.w500,
+                                          color: isSelected ? Colors.white70 : secondaryTextColor,
                                         ),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
                                       ),
                                     ],
                                   ],
@@ -553,6 +544,19 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
                         ),
                       ),
                       SizedBox(height: isTablet ? 30 : 24),
+                    ],
+
+                    // Earlier access that ended: one quiet line.
+                    if (package.earlierAccessNote != null) ...[
+                      Padding(
+                        padding: EdgeInsets.symmetric(horizontal: hPadding),
+                        child: EarlierAccessNote(
+                          note: package.earlierAccessNote!,
+                          isDark: isDark,
+                          isTablet: isTablet,
+                        ),
+                      ),
+                      SizedBox(height: isTablet ? 22 : 16),
                     ],
 
                     // Course Overview
@@ -690,63 +694,47 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
                   constraints: BoxConstraints(maxWidth: ResponsiveHelper.getMaxContentWidth(context)),
                   child: Row(
                     children: [
-                      // Price
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.end,
-                            children: [
+                      // The selected plan's length (the iOS app shows no prices)
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (_formatDuration(displayDuration).isNotEmpty)
                               Text(
-                                _formatPrice(displayPrice),
+                                _formatDuration(displayDuration),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
                                   fontFamily: 'Poppins',
-                                  fontSize: isTablet ? 35 : 28,
-                                  fontWeight: FontWeight.w400,
+                                  fontSize: isTablet ? 22 : 18,
+                                  fontWeight: FontWeight.w600,
                                   color: priceColor,
                                 ),
                               ),
-                              if (originalForDiscount != null && originalForDiscount > displayPrice) ...[
-                                SizedBox(width: isTablet ? 10 : 8),
-                                Padding(
-                                  padding: EdgeInsets.only(bottom: isTablet ? 6 : 4),
-                                  child: Text(
-                                    _formatPrice(originalForDiscount),
-                                    style: TextStyle(
-                                      fontFamily: 'Poppins',
-                                      fontSize: isTablet ? 20 : 16,
-                                      fontWeight: FontWeight.w400,
-                                      color: textColor.withValues(alpha: 0.4),
-                                      decoration: TextDecoration.lineThrough,
-                                    ),
+                            if (discount > 0) ...[
+                              SizedBox(height: isTablet ? 3 : 2),
+                              Container(
+                                padding: EdgeInsets.symmetric(horizontal: isTablet ? 10 : 8, vertical: isTablet ? 3 : 2),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF4CAF50).withValues(alpha: 0.1),
+                                  borderRadius: BorderRadius.circular(isTablet ? 6 : 4),
+                                ),
+                                child: Text(
+                                  '$discount% OFF',
+                                  style: TextStyle(
+                                    fontFamily: 'Poppins',
+                                    fontSize: isTablet ? 14 : 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: const Color(0xFF4CAF50),
                                   ),
                                 ),
-                              ],
+                              ),
                             ],
-                          ),
-                          if (discount > 0) ...[
-                            SizedBox(height: isTablet ? 3 : 2),
-                            Container(
-                              padding: EdgeInsets.symmetric(horizontal: isTablet ? 10 : 8, vertical: isTablet ? 3 : 2),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF4CAF50).withValues(alpha: 0.1),
-                                borderRadius: BorderRadius.circular(isTablet ? 6 : 4),
-                              ),
-                              child: Text(
-                                '$discount% OFF',
-                                style: TextStyle(
-                                  fontFamily: 'Poppins',
-                                  fontSize: isTablet ? 14 : 11,
-                                  fontWeight: FontWeight.w600,
-                                  color: const Color(0xFF4CAF50),
-                                ),
-                              ),
-                            ),
                           ],
-                        ],
+                        ),
                       ),
-                      const Spacer(),
+                      const SizedBox(width: 12),
                       // Buy / Upgrade Button
                       Builder(
                         builder: (context) {
@@ -784,7 +772,10 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
                             onTap: _isProcessing
                                 ? null
                                 : canUpgrade
-                                    ? () => WebStoreLauncher.openProductPage(context, productType: 'packages', productId: package.packageId)
+                                    ? () {
+                                        _sentToWebStore = true;
+                                        WebStoreLauncher.openProductPage(context, productType: 'packages', productId: package.packageId);
+                                      }
                                     : _showPaymentPopup,
                             child: Container(
                               width: isTablet ? 200 : 160,
@@ -808,13 +799,19 @@ class _PackageAccessScreenState extends State<PackageAccessScreen>
                                       padding: EdgeInsets.only(right: 6),
                                       child: Icon(Icons.open_in_new, color: Colors.white, size: 16),
                                     ),
-                                    Text(
-                                      canUpgrade ? 'Change Plan' : 'Learn More',
-                                      style: TextStyle(
-                                        fontFamily: 'Poppins',
-                                        fontSize: isTablet ? 22 : 18,
-                                        fontWeight: FontWeight.w600,
-                                        color: Colors.white,
+                                    Flexible(
+                                      child: FittedBox(
+                                        fit: BoxFit.scaleDown,
+                                        child: Text(
+                                          canUpgrade ? 'Change Plan' : 'Learn More',
+                                          maxLines: 1,
+                                          style: TextStyle(
+                                            fontFamily: 'Poppins',
+                                            fontSize: isTablet ? 22 : 18,
+                                            fontWeight: FontWeight.w600,
+                                            color: Colors.white,
+                                          ),
+                                        ),
                                       ),
                                     ),
                                   ],

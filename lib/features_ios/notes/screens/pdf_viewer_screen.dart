@@ -2554,7 +2554,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
                                                   ),
                                                   TextButton(
                                                     onPressed: () => Navigator.pop(dialogContext, true),
-                                                    child: Text(
+                                                    child: const Text(
                                                       'Remove',
                                                       style: TextStyle(color: AppColors.error),
                                                     ),
@@ -3102,11 +3102,11 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
       ScaffoldMessenger.of(context)
         ..clearSnackBars()
         ..showSnackBar(
-          SnackBar(
-            content: const Text('Select text first by long-pressing on it'),
-            duration: const Duration(seconds: 2),
+          const SnackBar(
+            content: Text('Select text first by long-pressing on it'),
+            duration: Duration(seconds: 2),
             behavior: SnackBarBehavior.floating,
-            margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            margin: EdgeInsets.fromLTRB(16, 0, 16, 8),
           ),
         );
       return;

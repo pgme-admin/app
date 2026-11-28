@@ -852,6 +852,7 @@ class _AddressSheetState extends State<_AddressSheet> {
         ),
         const SizedBox(height: 4),
         TextFormField(
+          onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(), // close the keyboard on a tap outside (iOS number pads have no return key)
           controller: controller,
           keyboardType: keyboardType,
           inputFormatters: inputFormatters,
@@ -950,6 +951,7 @@ class _AddressSheetState extends State<_AddressSheet> {
               });
             }
             return TextFormField(
+              onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(), // close the keyboard on a tap outside (iOS number pads have no return key)
               controller: controller,
               focusNode: focusNode,
               style: TextStyle(

@@ -18,6 +18,12 @@ import 'package:pgme/core/widgets/address_bottom_sheet.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
 import 'package:pgme/core/widgets/gateway_widget.dart';
 import 'package:pgme/core/widgets/live_label.dart';
+import 'package:pgme/core/utils/display_format.dart';
+import 'package:pgme/core/widgets/screen_title_bar.dart';
+import 'package:pgme/core/widgets/skeletons.dart';
+import 'package:pgme/core/widgets/state_views.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
+import 'package:pgme/core/widgets/payment_back_guard.dart';
 
 /// Workshop detail — agenda, per-day join, attendance and certificate.
 ///
@@ -28,6 +34,19 @@ class WorkshopDetailsScreen extends StatefulWidget {
   final String workshopId;
 
   const WorkshopDetailsScreen({super.key, required this.workshopId});
+
+  /// How a payment confirmed after the student left this page ended (the
+  /// SnackBar; session detail's words, and iOS does not say "payment").
+  static String afterLeavingText(bool confirmed, String title) {
+    if (confirmed) {
+      return Platform.isIOS
+          ? "You're registered for $title."
+          : "Payment confirmed. You're registered for $title.";
+    }
+    return Platform.isIOS
+        ? 'We could not confirm your registration for $title. Please contact support.'
+        : 'We could not confirm your payment for $title. Please contact support.';
+  }
 
   @override
   State<WorkshopDetailsScreen> createState() => _WorkshopDetailsScreenState();
@@ -47,6 +66,12 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
   String? _error;
   bool _isEnrolling = false;
   bool _isPurchasing = false;
+
+  // While a payment runs, Back asks "Leave payment?" (PaymentBackGuard, the
+  // same as on session detail); the question closes itself when the
+  // payment moves on.
+  final GlobalKey<PaymentBackGuardState> _paymentGuard = GlobalKey<PaymentBackGuardState>();
+  bool _confirmingPayment = false;
   bool _isClaimingCertificate = false;
   String? _joiningSessionId;
 
@@ -108,12 +133,19 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
         });
       }
     } catch (e) {
-      if (mounted) {
-        setState(() {
-          _error = e.toString().replaceAll('Exception: ', '');
-          _isLoading = false;
-        });
+      if (!mounted) return;
+      if (_workshop != null) {
+        // A failed refresh keeps the workshop on screen and says why.
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text(friendlyErrorMessage(e)),
+          action: SnackBarAction(label: 'Retry', onPressed: _load),
+        ));
+        return;
       }
+      setState(() {
+        _error = friendlyErrorMessage(e);
+        _isLoading = false;
+      });
     }
   }
 
@@ -166,7 +198,21 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
     }
   }
 
+  bool _paymentFlowActive = false;
+
+  /// One payment flow at a time: a second tap while the billing details
+  /// load used to open a second address sheet.
   Future<void> _initiatePayment() async {
+    if (_paymentFlowActive) return;
+    _paymentFlowActive = true;
+    try {
+      await _runPaymentFlow();
+    } finally {
+      _paymentFlowActive = false;
+    }
+  }
+
+  Future<void> _runPaymentFlow() async {
     final workshop = _workshop;
     if (workshop == null) return;
 
@@ -205,6 +251,10 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
     final termsAccepted = addressResult['terms_accepted'] as bool?;
 
     setState(() => _isPurchasing = true);
+    // Kept for a confirmation that ends after the student left this page.
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    final title = _workshop?.title ?? 'this workshop';
+    final workshopId = widget.workshopId;
     try {
       final paymentSession = await _workshopService.initSession(
         widget.workshopId,
@@ -215,6 +265,8 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
 
       if (!mounted) return;
 
+      // The payment page opens on top: its own "Leave payment?" takes over.
+      _paymentGuard.currentState?.closeQuestion();
       final result =
           await Navigator.of(context, rootNavigator: true).push<GatewayResponse>(
         MaterialPageRoute(
@@ -227,15 +279,27 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
         ),
       );
 
-      if (result == null || !mounted) return;
+      if (result == null) return;
 
+      // A payment that went through is verified once even if this page has
+      // gone meanwhile (Leave, or a link replaced the screens), as on
+      // session detail: a SnackBar then says how it ended.
       if (result.isSuccess) {
-        final verification = await _workshopService.confirmSession(
-          workshopId: widget.workshopId,
-          paymentSessionId: result.paymentSessionId!,
-          paymentId: result.paymentId!,
-          signature: result.signature,
+        if (mounted) setState(() => _confirmingPayment = true);
+        final verification = await PaymentBackGuard.confirmPaid(
+          verify: () => _workshopService.confirmSession(
+            workshopId: workshopId,
+            paymentSessionId: result.paymentSessionId!,
+            paymentId: result.paymentId!,
+            signature: result.signature,
+          ),
+          confirmed: (answer) => answer.success,
+          onScreen: () => mounted,
+          messenger: messenger,
+          afterLeavingText: (ok) => WorkshopDetailsScreen.afterLeavingText(ok, title),
+          guard: () => _paymentGuard.currentState,
         );
+        if (verification == null) return; // page gone: already reported
         await _load();
         if (mounted) {
           showAppDialog(
@@ -248,6 +312,8 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
                 : AppDialogType.error,
           );
         }
+      } else if (!mounted) {
+        return;
       } else if (result.isFailed) {
         showAppDialog(context,
             message: 'Payment failed: ${result.errorMessage ?? "Unknown error"}');
@@ -256,14 +322,21 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
             message: 'Payment cancelled', type: AppDialogType.info);
       }
     } catch (e) {
+      _paymentGuard.currentState?.closeQuestion();
       if (mounted) {
         showAppDialog(context,
             message: e.toString().replaceAll('Exception: ', ''));
       }
     } finally {
-      if (mounted) setState(() => _isPurchasing = false);
+      if (mounted) {
+        setState(() {
+          _isPurchasing = false;
+          _confirmingPayment = false;
+        });
+      }
     }
   }
+
 
   /// Join one day. Registers attendance server-side, then opens the Zoom SDK
   /// in-app — the same path a standalone live session uses, because a day *is*
@@ -340,48 +413,26 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
   // Formatting
   // ==========================================================================
 
-  static const _months = [
-    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
-  ];
-
+  // Times and dates are India time, in the app's one date format.
   String _formatTime(String iso) {
-    try {
-      final dt = DateTime.parse(iso).toLocal();
-      final hour = dt.hour > 12 ? dt.hour - 12 : (dt.hour == 0 ? 12 : dt.hour);
-      final minute = dt.minute.toString().padLeft(2, '0');
-      return '$hour:$minute ${dt.hour >= 12 ? 'PM' : 'AM'}';
-    } catch (_) {
-      return '';
-    }
+    final dt = parseApiDate(iso);
+    return dt == null ? '' : '${formatIstTime(dt)}${istSuffix()}';
   }
 
+  /// "Mon, 12 Mar".
   String _formatDayHeading(String iso) {
-    try {
-      final dt = DateTime.parse(iso).toLocal();
-      const week = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-      return '${week[dt.weekday - 1]}, ${_months[dt.month - 1]} ${dt.day}';
-    } catch (_) {
-      return '';
-    }
+    final dt = parseApiDate(iso);
+    return dt == null ? '' : formatIstWeekdayDayMonth(dt);
   }
 
+  /// "12–14 Mar 2027", "28 Mar – 2 Apr 2027" or "12 Mar 2027".
   String _dateRange() {
     final w = _workshop;
     if (w == null) return '';
-    try {
-      final s = DateTime.parse(w.startDate).toLocal();
-      final e = DateTime.parse(w.endDate).toLocal();
-      if (s.year == e.year && s.month == e.month && s.day == e.day) {
-        return '${_months[s.month - 1]} ${s.day}, ${s.year}';
-      }
-      if (s.month == e.month && s.year == e.year) {
-        return '${s.day}–${e.day} ${_months[s.month - 1]} ${s.year}';
-      }
-      return '${_months[s.month - 1]} ${s.day} – ${_months[e.month - 1]} ${e.day}, ${e.year}';
-    } catch (_) {
-      return '';
-    }
+    final s = parseApiDate(w.startDate);
+    final e = parseApiDate(w.endDate);
+    if (s == null || e == null) return '';
+    return formatIstDateRange(s, e);
   }
 
   /// "2d 4h" / "12m" until [iso]; null once it has passed.
@@ -403,7 +454,7 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
 
   String _formatPrice(num price) {
     if (Platform.isIOS) return '';
-    return '₹${price.toInt().toString().replaceAllMapped(RegExp(r'(\d{1,3})(?=(\d{3})+(?!\d))'), (m) => '${m[1]},')}';
+    return formatInr(price.toInt());
   }
 
   // ==========================================================================
@@ -425,34 +476,61 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
     final iconColor = isDark ? AppColors.secondaryBlue : AppColors.primaryBlue;
     final buttonColor = isDark ? const Color(0xFF0047CF) : AppColors.primaryBlue;
 
-    return Scaffold(
+    // From "Register" until the payment is confirmed, Back asks "Leave
+    // payment?" (never a silent hold); the payment page itself asks on its
+    // own.
+    return PaymentBackGuard(
+      key: _paymentGuard,
+      busy: _isPurchasing,
+      confirming: _confirmingPayment,
+      startingText: PaymentBackGuard.startingMessageFor('this workshop'),
+      child: Scaffold(
       backgroundColor: backgroundColor,
       body: _isLoading
-          ? const Center(child: CircularProgressIndicator())
+          ? SkeletonDetail(header: _buildHeader(topPadding, textColor))
           : _error != null
-              ? _buildErrorState(textColor, iconColor)
+              ? Column(
+                  children: [
+                    _buildHeader(topPadding, textColor),
+                    Expanded(child: _buildErrorState(textColor, iconColor)),
+                  ],
+                )
               : _buildContent(topPadding, isDark, textColor, secondaryTextColor,
                   cardBgColor, surfaceColor, iconColor, buttonColor),
+    ),
     );
   }
 
   Widget _buildErrorState(Color textColor, Color iconColor) {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(32),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(Icons.error_outline, size: 64, color: iconColor),
-            const SizedBox(height: 16),
-            Text(_error ?? 'Failed to load workshop',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: textColor, fontSize: 16)),
-            const SizedBox(height: 16),
-            ElevatedButton(onPressed: _load, child: const Text('Retry')),
-          ],
-        ),
-      ),
+    return AppErrorState(
+      message: _error ?? 'Failed to load workshop',
+      onRetry: () {
+        setState(() => _isLoading = true);
+        _load();
+      },
+      // Opened from a link to something gone or not visible: a way out.
+      secondaryLabel: 'Go back',
+      onSecondary: _goBack,
+    );
+  }
+
+  /// The on-screen back (title bar, and "Go back" on the error state): the
+  /// same as Android's Back, so the PopScope holding Back while a payment
+  /// runs is asked first (`context.pop()` skipped it), then the page closes,
+  /// or goes Home when nothing is under it (as before).
+  void _goBack() => AppBack.back(context);
+
+  /// The title bar, shared by the loading, error and loaded states.
+  Widget _buildHeader(double topPadding, Color textColor) {
+    final isTablet = ResponsiveHelper.isTablet(context);
+    return ScreenTitleBar(
+      title: 'Workshop Details',
+      onBack: _goBack,
+      color: textColor,
+      topInset: topPadding,
+      horizontalPadding: isTablet ? ResponsiveHelper.horizontalPadding(context) : 16.0,
+      fontSize: isTablet ? 26 : 20,
+      arrowSize: isTablet ? 30 : 24,
     );
   }
 
@@ -476,48 +554,8 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                SizedBox(height: topPadding),
                 // Header
-                Padding(
-                  padding: const EdgeInsets.only(top: 16),
-                  child: Stack(
-                    children: [
-                      Positioned(
-                        left: hPadding,
-                        child: GestureDetector(
-                          onTap: () {
-                            if (context.canPop()) {
-                              context.pop();
-                            } else {
-                              context.go('/home');
-                            }
-                          },
-                          child: SizedBox(
-                            width: isTablet ? 30 : 24,
-                            height: isTablet ? 30 : 24,
-                            child: Icon(Icons.arrow_back,
-                                size: isTablet ? 30 : 24, color: textColor),
-                          ),
-                        ),
-                      ),
-                      Center(
-                        child: Text(
-                          'Workshop Details',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            fontFamily: 'Poppins',
-                            fontWeight: FontWeight.w500,
-                            fontSize: isTablet ? 26 : 20,
-                            height: 1.0,
-                            letterSpacing: -0.5,
-                            color: textColor,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 17),
+                _buildHeader(topPadding, textColor),
 
                 // Hero card
                 Padding(
@@ -648,7 +686,7 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
                     isDark,
                     Row(
                       children: [
-                        Icon(Icons.cancel_outlined, color: AppColors.error, size: 24),
+                        const Icon(Icons.cancel_outlined, color: AppColors.error, size: 24),
                         const SizedBox(width: 12),
                         Expanded(
                           child: Text(
@@ -1075,8 +1113,9 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.end,
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.end,
+            spacing: 12,
             children: [
               if (!Platform.isIOS)
                 Text(
@@ -1091,7 +1130,6 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
               if (!Platform.isIOS &&
                   w.compareAtPrice != null &&
                   w.compareAtPrice! > w.price) ...[
-                const SizedBox(width: 12),
                 Padding(
                   padding: const EdgeInsets.only(bottom: 4),
                   child: Text(
@@ -1620,12 +1658,11 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
                     color: textColor,
                   ),
                 ),
-                if (f.specialization != null &&
-                    f.specialization!.isNotEmpty) ...[
+                for (final line in f.subjectLines) ...[
                   const SizedBox(height: 2),
                   Text(
-                    f.specialization!,
-                    maxLines: 1,
+                    line,
+                    maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontFamily: 'Poppins',
@@ -1766,17 +1803,25 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
                       Icon(icon, color: Colors.white, size: 20),
                       const SizedBox(width: 8),
                     ],
-                    Text(
-                      label,
-                      style: TextStyle(
-                        fontFamily: 'Poppins',
-                        fontWeight: FontWeight.w500,
-                        fontSize: compact
-                            ? (isTablet ? 16 : 13)
-                            : (isTablet ? 20 : 16),
-                        height: 1.11,
-                        letterSpacing: 0.09,
-                        color: Colors.white,
+                    // One line that shrinks a little on narrow phones with
+                    // large text, instead of running out of the button.
+                    Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          style: TextStyle(
+                            fontFamily: 'Poppins',
+                            fontWeight: FontWeight.w500,
+                            fontSize: compact
+                                ? (isTablet ? 16 : 13)
+                                : (isTablet ? 20 : 16),
+                            height: 1.11,
+                            letterSpacing: 0.09,
+                            color: Colors.white,
+                          ),
+                        ),
                       ),
                     ),
                   ],
@@ -1805,13 +1850,17 @@ class _WorkshopDetailsScreenState extends State<WorkshopDetailsScreen>
             Icon(icon, size: isTablet ? 15 : 13, color: color),
             const SizedBox(width: 5),
           ],
-          Text(
-            text,
-            style: TextStyle(
-              fontFamily: 'Poppins',
-              fontWeight: FontWeight.w500,
-              fontSize: isTablet ? 14 : 11,
-              color: color,
+          Flexible(
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontFamily: 'Poppins',
+                fontWeight: FontWeight.w500,
+                fontSize: isTablet ? 14 : 11,
+                color: color,
+              ),
             ),
           ),
         ],

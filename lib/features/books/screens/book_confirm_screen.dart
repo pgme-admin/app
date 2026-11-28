@@ -7,15 +7,31 @@ import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/services/user_service.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/widgets/gateway_widget.dart';
+import 'package:pgme/core/widgets/payment_back_guard.dart';
 import 'package:pgme/core/widgets/address_bottom_sheet.dart';
 import 'package:pgme/core/models/address_model.dart';
 import 'package:pgme/features/books/providers/book_provider.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
 import 'package:pgme/core/utils/web_store_launcher.dart';
+import 'package:pgme/core/widgets/tappable.dart';
+import 'package:pgme/core/utils/display_format.dart';
 
 class BookConfirmScreen extends StatefulWidget {
   const BookConfirmScreen({super.key});
+
+  /// How a payment confirmed after the student left this page ended (the
+  /// SnackBar; session detail's words, and iOS does not say "payment").
+  static String afterLeavingText(bool confirmed) {
+    if (confirmed) {
+      return Platform.isIOS
+          ? 'Your book order is placed. You can follow it in Book Requests.'
+          : 'Payment confirmed. Your book order is placed; you can follow it in My Orders.';
+    }
+    return Platform.isIOS
+        ? 'We could not confirm your book order. Please contact support.'
+        : 'We could not confirm your payment for your book order. Please contact support.';
+  }
 
   @override
   State<BookConfirmScreen> createState() => _BookConfirmScreenState();
@@ -30,6 +46,12 @@ class _BookConfirmScreenState extends State<BookConfirmScreen>
 
   bool _isLoading = false;
   bool _isLoadingUser = true;
+
+  // While a payment runs, Back asks "Leave payment?" (PaymentBackGuard, the
+  // same as on session detail); the question closes itself when the
+  // payment moves on.
+  final GlobalKey<PaymentBackGuardState> _paymentGuard = GlobalKey<PaymentBackGuardState>();
+  bool _confirmingPayment = false;
 
   @override
   void initState() {
@@ -115,6 +137,8 @@ class _BookConfirmScreenState extends State<BookConfirmScreen>
     final termsAccepted = addressResult['terms_accepted'] as bool?;
 
     setState(() => _isLoading = true);
+    // Kept for a confirmation that ends after the student left this page.
+    final messenger = ScaffoldMessenger.maybeOf(context);
 
     try {
       // Step 1: Create Zoho payment session
@@ -130,7 +154,8 @@ class _BookConfirmScreenState extends State<BookConfirmScreen>
 
       if (!mounted) return;
 
-      // Step 2: Show Zoho payment widget
+      // Step 2: Show Zoho payment widget (its own "Leave payment?" takes over)
+      _paymentGuard.currentState?.closeQuestion();
       final result = await Navigator.of(context, rootNavigator: true).push<GatewayResponse>(
         MaterialPageRoute(
           builder: (context) => GatewayWidget(
@@ -143,21 +168,34 @@ class _BookConfirmScreenState extends State<BookConfirmScreen>
         ),
       );
 
-      // Step 3: Handle payment response
-      if (result != null && mounted) {
+      // Step 3: Handle payment response. A payment that went through is
+      // verified once even if this page has gone meanwhile (Leave, or a
+      // link replaced the screens), as on session detail: a SnackBar then
+      // says how it ended.
+      if (result != null) {
         if (result.isSuccess) {
+          if (mounted) setState(() => _confirmingPayment = true);
           // Verify payment with backend
-          final verification = await provider.confirmSession(
-            paymentSessionId: result.paymentSessionId!,
-            paymentId: result.paymentId!,
-            signature: result.signature,
+          final verification = await PaymentBackGuard.confirmPaid(
+            verify: () => provider.confirmSession(
+              paymentSessionId: result.paymentSessionId!,
+              paymentId: result.paymentId!,
+              signature: result.signature,
+            ),
+            confirmed: (answer) => answer.success,
+            onScreen: () => mounted,
+            messenger: messenger,
+            afterLeavingText: BookConfirmScreen.afterLeavingText,
+            guard: () => _paymentGuard.currentState,
           );
-
+          if (verification == null) return; // page gone: already reported
           if (verification.success && mounted) {
             context.go('/book-request-confirmation/${verification.purchaseId}');
           } else if (mounted) {
             _showError('Payment verification failed. Please contact support.');
           }
+        } else if (!mounted) {
+          return;
         } else if (result.isFailed) {
           _showError('Payment failed: ${result.errorMessage ?? "Unknown error"}');
         } else if (result.isCancelled) {
@@ -165,15 +203,20 @@ class _BookConfirmScreenState extends State<BookConfirmScreen>
         }
       }
     } catch (e) {
+      _paymentGuard.currentState?.closeQuestion();
       if (mounted) {
         _showError('Error processing order: $e');
       }
     } finally {
       if (mounted) {
-        setState(() => _isLoading = false);
+        setState(() {
+          _isLoading = false;
+          _confirmingPayment = false;
+        });
       }
     }
   }
+
 
   void _showError(String message) {
     if (!mounted) return;
@@ -204,7 +247,14 @@ class _BookConfirmScreenState extends State<BookConfirmScreen>
 
     final hPadding = isTablet ? ResponsiveHelper.horizontalPadding(context) : 16.0;
 
-    return Scaffold(
+    // From "Pay" until the payment is confirmed, Back asks "Leave payment?"
+    // (never a silent hold); the payment page itself asks on its own.
+    return PaymentBackGuard(
+      key: _paymentGuard,
+      busy: _isLoading,
+      confirming: _confirmingPayment,
+      startingText: PaymentBackGuard.startingMessageFor('your cart'),
+      child: Scaffold(
       backgroundColor: backgroundColor,
       body: Center(
         child: ConstrainedBox(
@@ -216,10 +266,7 @@ class _BookConfirmScreenState extends State<BookConfirmScreen>
             padding: EdgeInsets.only(top: topPadding + (isTablet ? 21 : 16), left: hPadding, right: hPadding),
             child: Row(
               children: [
-                GestureDetector(
-                  onTap: () => context.pop(),
-                  child: Icon(Icons.arrow_back, size: isTablet ? 30 : 24, color: textColor),
-                ),
+                AppBackButton(color: textColor),
                 const Spacer(),
                 Text(
                   Platform.isIOS ? 'Confirm' : 'Checkout',
@@ -231,7 +278,7 @@ class _BookConfirmScreenState extends State<BookConfirmScreen>
                   ),
                 ),
                 const Spacer(),
-                SizedBox(width: isTablet ? 30 : 24),
+                const SizedBox(width: AppBackButton.defaultBoxSize), // mirrors the back button
               ],
             ),
           ),
@@ -263,6 +310,7 @@ class _BookConfirmScreenState extends State<BookConfirmScreen>
 
                           // Recipient Name
                           TextFormField(
+                            onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(), // close the keyboard on a tap outside (iOS number pads have no return key)
                             controller: _recipientNameController,
                             decoration: InputDecoration(
                               labelText: 'Recipient Name',
@@ -289,6 +337,7 @@ class _BookConfirmScreenState extends State<BookConfirmScreen>
 
                           // Phone Number
                           TextFormField(
+                            onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(), // close the keyboard on a tap outside (iOS number pads have no return key)
                             controller: _phoneController,
                             keyboardType: TextInputType.phone,
                             maxLength: 10,
@@ -322,6 +371,7 @@ class _BookConfirmScreenState extends State<BookConfirmScreen>
 
                           // Address
                           TextFormField(
+                            onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(), // close the keyboard on a tap outside (iOS number pads have no return key)
                             controller: _addressController,
                             maxLines: 4,
                             maxLength: 500,
@@ -391,7 +441,7 @@ class _BookConfirmScreenState extends State<BookConfirmScreen>
                                                 ),
                                               ),
                                               Text(
-                                                '\u{20B9}${item.totalPrice}',
+                                                formatInr(item.totalPrice),
                                                 style: TextStyle(
                                                   fontSize: isTablet ? 17 : 14,
                                                   color: textColor,
@@ -414,7 +464,7 @@ class _BookConfirmScreenState extends State<BookConfirmScreen>
                                           ),
                                         ),
                                         Text(
-                                          '\u{20B9}${provider.cartSubtotal}',
+                                          formatInr(provider.cartSubtotal),
                                           style: TextStyle(
                                             fontSize: isTablet ? 17 : 14,
                                             color: textColor,
@@ -435,7 +485,7 @@ class _BookConfirmScreenState extends State<BookConfirmScreen>
                                           ),
                                         ),
                                         Text(
-                                          '\u{20B9}${provider.shippingCost}',
+                                          formatInr(provider.shippingCost),
                                           style: TextStyle(
                                             fontSize: isTablet ? 17 : 14,
                                             color: textColor,
@@ -459,7 +509,7 @@ class _BookConfirmScreenState extends State<BookConfirmScreen>
                                           ),
                                         ),
                                         Text(
-                                          '\u{20B9}${provider.cartTotal}',
+                                          formatInr(provider.cartTotal),
                                           style: TextStyle(
                                             fontSize: isTablet ? 22 : 18,
                                             fontWeight: FontWeight.w600,
@@ -526,6 +576,7 @@ class _BookConfirmScreenState extends State<BookConfirmScreen>
       ),
         ),
       ),
+    ),
     );
   }
 }

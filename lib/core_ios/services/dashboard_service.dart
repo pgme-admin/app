@@ -544,7 +544,10 @@ class DashboardService {
   }
 
   /// Get series for a specific package
-  Future<({List<SeriesModel> series, bool isPurchased, bool accessRevoked})> getPackageSeries(String packageId) async {
+  /// Also returns the student's access to it. `previousAccessEnded` / `previousAccessEndedAt` come from newer servers
+  /// only (false / null otherwise): the student had this package before and
+  /// the access ended. The package is then sold like any other.
+  Future<({List<SeriesModel> series, bool isPurchased, bool accessRevoked, bool previousAccessEnded, String? previousAccessEndedAt})> getPackageSeries(String packageId) async {
     try {
       debugPrint('=== DashboardService: Getting package series ===');
       debugPrint('Package ID: $packageId');
@@ -559,6 +562,9 @@ class DashboardService {
         final data = response.data['data'];
         final isPurchased = data['is_purchased'] == true;
         final accessRevoked = data['access_revoked'] == true;
+        final previousAccessEnded = data['previous_access_ended'] == true;
+        final endedAt = data['previous_access_ended_at'];
+        final previousAccessEndedAt = endedAt is String && endedAt.isNotEmpty ? endedAt : null;
         final seriesData = data['series'] as List;
         debugPrint('Series data list: $seriesData');
         debugPrint('Is purchased: $isPurchased, Access revoked: $accessRevoked');
@@ -568,7 +574,13 @@ class DashboardService {
             .toList();
 
         debugPrint('√ ${series.length} series retrieved');
-        return (series: series, isPurchased: isPurchased, accessRevoked: accessRevoked);
+        return (
+          series: series,
+          isPurchased: isPurchased,
+          accessRevoked: accessRevoked,
+          previousAccessEnded: previousAccessEnded,
+          previousAccessEndedAt: previousAccessEndedAt,
+        );
       } else {
         debugPrint('✗ Failed to retrieve series');
         throw Exception('Failed to retrieve series');

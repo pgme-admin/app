@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
+import 'package:pgme/core/widgets/tappable.dart';
 
 class AboutScreen extends StatelessWidget {
   const AboutScreen({super.key});
@@ -39,24 +40,7 @@ class AboutScreen extends StatelessWidget {
               padding: EdgeInsets.all(isTablet ? 20 : 16),
               child: Row(
                 children: [
-                  GestureDetector(
-                    onTap: () => context.pop(),
-                    child: Container(
-                      width: isTablet ? 54 : 44,
-                      height: isTablet ? 54 : 44,
-                      decoration: BoxDecoration(
-                        color: cardColor,
-                        borderRadius: BorderRadius.circular(isTablet ? 16 : 12),
-                      ),
-                      child: Center(
-                        child: Icon(
-                          Icons.arrow_back_ios_new,
-                          size: isTablet ? 22 : 18,
-                          color: textColor,
-                        ),
-                      ),
-                    ),
-                  ),
+                  AppBackButton(color: textColor, height: isTablet ? 54 : 44),
                   SizedBox(width: isTablet ? 20 : 16),
                   Text(
                     'About',

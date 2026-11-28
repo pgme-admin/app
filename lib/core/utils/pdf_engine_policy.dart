@@ -4,6 +4,7 @@ import 'dart:io' show Platform;
 import 'package:device_info_plus/device_info_plus.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
+import 'package:pgme/core/utils/reader_sample.dart';
 
 // Both reader screens are named `PdfViewerScreen`, so each gets a prefix.
 import 'package:pgme/features/notes/screens/pdf_viewer_screen.dart'
@@ -97,6 +98,7 @@ class PdfEnginePolicy {
     String? filePath,
     String title = 'PDF Viewer',
     String? source,
+    ReaderSample? sample,
   }) {
     if (usePdfrx) {
       return pdfrx_reader.PdfViewerScreen(
@@ -106,6 +108,7 @@ class PdfEnginePolicy {
         filePath: filePath,
         title: title,
         source: source,
+        sample: sample,
       );
     }
     return syncfusion_reader.PdfViewerScreen(

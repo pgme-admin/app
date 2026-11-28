@@ -1,7 +1,6 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
@@ -14,6 +13,7 @@ import 'package:pgme/core/utils/web_store_launcher.dart';
 import 'package:pgme/features/purchase/widgets/upgrade_options_sheet.dart';
 import 'package:pgme/core/utils/pdf_engine_policy.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
 
 class MyRecordsScreen extends StatefulWidget {
   const MyRecordsScreen({super.key});
@@ -185,10 +185,7 @@ class _MyRecordsScreenState extends State<MyRecordsScreen>
                   padding: EdgeInsets.symmetric(horizontal: isTablet ? ResponsiveHelper.horizontalPadding(context) : 16),
                   child: Row(
                     children: [
-                      GestureDetector(
-                        onTap: () => context.pop(),
-                        child: Icon(Icons.arrow_back, size: isTablet ? 30 : 24, color: textColor),
-                      ),
+                      AppBackButton(color: textColor),
                       const Spacer(),
                       Text(
                         Platform.isIOS ? 'My Records' : 'My Orders',
@@ -200,7 +197,7 @@ class _MyRecordsScreenState extends State<MyRecordsScreen>
                         ),
                       ),
                       const Spacer(),
-                      SizedBox(width: isTablet ? 30 : 24),
+                      const SizedBox(width: AppBackButton.defaultBoxSize), // mirrors the back button
                     ],
                   ),
                 ),
