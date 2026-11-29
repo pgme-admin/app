@@ -237,6 +237,9 @@ class ApiConstants {
   static const String createEbookOrder = '/ebook-orders/create-order';
   static const String verifyEbookPayment = '/ebook-orders/verify-payment';
   static String ebookViewUrl(String bookId) => '/ebook-orders/$bookId/view-url';
+  /// Free e-book: into the library with no payment (29 Nov 2026)
+  static const String claimFreeEbook = '/ebook-orders/claim-free';
+  static String get activeClaimFreeRead => _useAlias ? '/user-reads/claim-free' : claimFreeEbook;
   static String get activeUserReads => _useAlias ? '/user-reads' : ebookOrders;
   static String get activeInitUserRead => _useAlias ? '/user-reads/init-session' : createEbookOrder;
   static String get activeConfirmUserRead => _useAlias ? '/user-reads/confirm' : verifyEbookPayment;

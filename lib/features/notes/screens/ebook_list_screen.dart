@@ -200,6 +200,12 @@ class _EbookListScreenState extends State<EbookListScreen>
   Future<void> _handleBuy(BookModel book) async {
     if (_isPurchasing) return;
 
+    // Free e-book: into the library, no payment (on iOS too: nothing is sold)
+    if (book.ebookFree) {
+      await _getFree(book);
+      return;
+    }
+
     // iOS: redirect to web store to avoid Apple IAP requirement
     if (WebStoreLauncher.shouldUseWebStore) {
       WebStoreLauncher.openProductPage(
@@ -306,12 +312,33 @@ class _EbookListScreenState extends State<EbookListScreen>
     }
   }
 
+  /// Free e-book (Aviraj, 29 Nov 2026): "Get" puts the whole e-book in the
+  /// student's library with no payment, address or invoice. It then reads
+  /// like any e-book they own.
+  Future<void> _getFree(BookModel book) async {
+    setState(() => _isPurchasing = true);
+    try {
+      await _ebookOrderService.claimFree(book.bookId);
+      if (!mounted) return;
+      setState(() => _purchasedBookIds.add(book.bookId));
+      _showSuccess('Added to your library. Tap Read to open it.');
+    } catch (e) {
+      if (mounted) _showError(e.toString().replaceAll('Exception: ', ''));
+    } finally {
+      if (mounted) setState(() => _isPurchasing = false);
+    }
+  }
+
   /// Opens the free sample. Buying from its last page is the same purchase
-  /// as from the book itself (iOS: the web store).
+  /// as from the book itself (iOS: the web store; a free e-book: Get).
   Future<void> _openSample(BookModel book) async {
     final result = await context.pushNamed<String>(
       'ebook-sample',
-      queryParameters: {'bookId': book.bookId, 'title': book.title},
+      queryParameters: {
+        'bookId': book.bookId,
+        'title': book.title,
+        if (book.ebookFree) 'free': '1',
+      },
     );
     if (mounted && result == EbookSampleScreen.buyResult) {
       await _handleBuy(book);
@@ -1222,7 +1249,7 @@ class _EbookListScreenState extends State<EbookListScreen>
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 Text(
-                                  _formatPrice(book.actualPrice),
+                                  book.ebookFree ? 'Free' : _formatPrice(book.actualPrice),
                                   style: TextStyle(
                                     fontFamily: 'Poppins',
                                     fontWeight: FontWeight.w700,
@@ -1231,7 +1258,7 @@ class _EbookListScreenState extends State<EbookListScreen>
                                   ),
                                   overflow: TextOverflow.ellipsis,
                                 ),
-                                if (book.hasDiscount)
+                                if (book.hasDiscount && !book.ebookFree)
                                   Text(
                                     _formatPrice(book.originalPrice ?? book.price),
                                     style: TextStyle(
@@ -1260,7 +1287,7 @@ class _EbookListScreenState extends State<EbookListScreen>
                                 padding: EdgeInsets.symmetric(horizontal: isTablet ? 16 : 12),
                               ),
                               child: Text(
-                                Platform.isIOS ? 'View' : 'Buy',
+                                book.ebookFree ? 'Get' : Platform.isIOS ? 'View' : 'Buy',
                                 style: TextStyle(
                                   fontFamily: 'Poppins',
                                   fontWeight: FontWeight.w600,
@@ -1543,15 +1570,15 @@ class _EbookListScreenState extends State<EbookListScreen>
                       ],
                       Row(
                         children: [
-                          // Price section
-                          if (!Platform.isIOS)
+                          // Price section ("Free" on iOS too: nothing is sold)
+                          if (!Platform.isIOS || book.ebookFree)
                             Expanded(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
                                   Text(
-                                    _formatPrice(book.actualPrice),
+                                    book.ebookFree ? 'Free' : _formatPrice(book.actualPrice),
                                     style: TextStyle(
                                       fontFamily: 'Poppins',
                                       fontWeight: FontWeight.w700,
@@ -1559,7 +1586,7 @@ class _EbookListScreenState extends State<EbookListScreen>
                                       color: textColor,
                                     ),
                                   ),
-                                  if (book.hasDiscount)
+                                  if (book.hasDiscount && !book.ebookFree)
                                     Row(
                                       children: [
                                         Text(
@@ -1586,7 +1613,7 @@ class _EbookListScreenState extends State<EbookListScreen>
                                 ],
                               ),
                             ),
-                          if (Platform.isIOS) const Spacer(),
+                          if (Platform.isIOS && !book.ebookFree) const Spacer(),
                           SizedBox(
                             height: isTablet ? 52 : 46,
                             child: ElevatedButton(
@@ -1604,7 +1631,7 @@ class _EbookListScreenState extends State<EbookListScreen>
                                 padding: EdgeInsets.symmetric(horizontal: isTablet ? 32 : 24),
                               ),
                               child: Text(
-                                Platform.isIOS ? 'View in Store' : 'Buy Now',
+                                book.ebookFree ? 'Get it free' : Platform.isIOS ? 'View in Store' : 'Buy Now',
                                 style: TextStyle(
                                   fontFamily: 'Poppins',
                                   fontWeight: FontWeight.w600,

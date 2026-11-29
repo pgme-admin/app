@@ -88,10 +88,14 @@ class SampleEndView extends StatelessWidget {
     required this.onBack,
     required this.onClose,
     this.isIOS,
+    this.free = false,
   });
 
   final String title;
   final bool dark;
+
+  /// A free e-book: "Get it free" instead of buying (29 Nov 2026).
+  final bool free;
 
   /// The app's normal purchase path for this e-book.
   final VoidCallback onBuy;
@@ -152,7 +156,7 @@ class SampleEndView extends StatelessWidget {
                             borderRadius: BorderRadius.circular(12)),
                         elevation: 0,
                       ),
-                      child: Text(ebookBuyLabel(isIOS: isIOS),
+                      child: Text(free ? 'Get it free' : ebookBuyLabel(isIOS: isIOS),
                           style: const TextStyle(
                               fontFamily: 'Poppins',
                               fontSize: 15,

@@ -27,12 +27,16 @@ class EbookSampleScreen extends StatefulWidget {
     super.key,
     required this.bookId,
     this.title = 'Sample',
+    this.free = false,
     this.service,
     this.readerBuilder,
   });
 
   final String bookId;
   final String title;
+
+  /// A free e-book: the last page offers "Get it free" (29 Nov 2026).
+  final bool free;
 
   /// For tests.
   final EbookSampleService? service;
@@ -187,6 +191,7 @@ class _EbookSampleScreenState extends State<EbookSampleScreen> {
                 child: SampleEndView(
                   title: _shownTitle,
                   dark: dark,
+                  free: widget.free,
                   onBuy: () => _close(EbookSampleScreen.buyResult),
                   onBack: sample.backToSample,
                   onClose: _close,

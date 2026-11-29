@@ -84,6 +84,27 @@ class EbookAccessService {
     }
   }
 
+  /// Free e-book (Aviraj, 29 Nov 2026): puts it in the student's library
+  /// with no payment. Already in the library also counts as done.
+  Future<void> claimFree(String bookId) async {
+    try {
+      final response = await _apiService.dio.post(
+        ApiConstants.activeClaimFreeRead,
+        data: {'book_id': bookId},
+      );
+      final ok = (response.statusCode == 200 || response.statusCode == 201) &&
+          response.data['success'] == true;
+      if (!ok) throw Exception('The e-book could not be added to your library');
+    } on DioException catch (e) {
+      debugPrint('DioException claiming free ebook: ${e.message}');
+      if (isNoConnectionError(e)) throw const NoConnectionException();
+      if (e.response?.data is Map && e.response?.data['message'] != null) {
+        throw Exception(e.response?.data['message']);
+      }
+      throw Exception("Couldn't reach the server. Please try again.");
+    }
+  }
+
   /// Get user's accessible ebooks
   Future<List<EbookAccessModel>> getUserAccessibleEbooks() async {
     try {

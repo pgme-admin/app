@@ -623,7 +623,8 @@ class AppRouter {
             pageBuilder: (context, state) {
               final bookId = state.uri.queryParameters['bookId'] ?? '';
               final title = state.uri.queryParameters['title'] ?? 'Sample';
-              return _page(state, EbookSampleScreen(bookId: bookId, title: title),
+              final free = state.uri.queryParameters['free'] == '1';
+              return _page(state, EbookSampleScreen(bookId: bookId, title: title, free: free),
                   iosSwipeBack: false);
             },
           ),

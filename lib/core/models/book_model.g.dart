@@ -33,6 +33,8 @@ BookModel _$BookModelFromJson(Map<String, dynamic> json) => BookModel(
           ? null
           : BookSubject.fromJson(json['subject'] as Map<String, dynamic>),
       ebook: json['ebook'] as bool? ?? false,
+      ebookFree:
+          json['ebook_free'] == null ? false : jsonTrue(json['ebook_free']),
       ebookFileFormat: json['ebook_file_format'] as String?,
       ebookFileSizeMb: (json['ebook_file_size_mb'] as num?)?.toDouble(),
       hasSample:
@@ -64,6 +66,7 @@ Map<String, dynamic> _$BookModelToJson(BookModel instance) => <String, dynamic>{
       'pages': instance.pages,
       'subject': instance.subject,
       'ebook': instance.ebook,
+      'ebook_free': instance.ebookFree,
       'ebook_file_format': instance.ebookFileFormat,
       'ebook_file_size_mb': instance.ebookFileSizeMb,
       'has_sample': instance.hasSample,

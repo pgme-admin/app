@@ -60,6 +60,11 @@ class BookModel {
   @JsonKey(name: 'ebook', defaultValue: false)
   final bool ebook;
 
+  /// Free e-book: "Get it free" puts it in the library with no payment
+  /// (Aviraj, 29 Nov 2026). False from servers without free e-books.
+  @JsonKey(name: 'ebook_free', fromJson: jsonTrue)
+  final bool ebookFree;
+
   @JsonKey(name: 'ebook_file_format')
   final String? ebookFileFormat;
 
@@ -98,6 +103,7 @@ class BookModel {
     this.pages,
     this.subject,
     this.ebook = false,
+    this.ebookFree = false,
     this.ebookFileFormat,
     this.ebookFileSizeMb,
     this.hasSample = false,
@@ -152,6 +158,7 @@ class BookModel {
     int? pages,
     BookSubject? subject,
     bool? ebook,
+    bool? ebookFree,
     String? ebookFileFormat,
     double? ebookFileSizeMb,
     bool? hasSample,
@@ -181,6 +188,7 @@ class BookModel {
       pages: pages ?? this.pages,
       subject: subject ?? this.subject,
       ebook: ebook ?? this.ebook,
+      ebookFree: ebookFree ?? this.ebookFree,
       ebookFileFormat: ebookFileFormat ?? this.ebookFileFormat,
       ebookFileSizeMb: ebookFileSizeMb ?? this.ebookFileSizeMb,
       hasSample: hasSample ?? this.hasSample,
