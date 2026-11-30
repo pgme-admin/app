@@ -587,6 +587,30 @@ void main() {
       await finish(tester);
     });
 
+    testWidgets('opened from the picture, registered there: back on Home the banner says View Details',
+        (tester) async {
+      // 30 Nov 2026: only the button re-read the banner on return, so after
+      // registering from the picture's page Home kept "Click here to register"
+      // until the app resumed or 5 minutes passed.
+      final s = _Server(laterJson);
+      await pumpCarousel(tester, s, [banner('b1', '/session/s1')]);
+      await settle(tester);
+      expect(find.text(kClickToRegister), findsOneWidget);
+
+      // The picture (above the title and button) opens the plain page
+      await tester.tapAt(tester.getTopLeft(find.byType(LiveClassCarousel)) + const Offset(195, 60));
+      await tapThrough(tester);
+      expect(opened, ['/session/s1']);
+
+      // Registered on that page, then back to Home
+      s.enrolled = true;
+      GoRouter.of(tester.element(find.text('session page'))).pop();
+      await settle(tester);
+      expect(find.text(kViewDetails), findsOneWidget);
+      expect(find.text(kClickToRegister), findsNothing);
+      await finish(tester);
+    });
+
     testWidgets('paid class on iOS: the session page\'s words, no price', (tester) async {
       final json = sessionJson(start: now.subtract(const Duration(minutes: 5)), status: 'live', isFree: false, price: 499);
       final s = _Server(json, access: {'has_access': false, 'is_free': false, 'price': 499, 'access_mode': 'everyone'});

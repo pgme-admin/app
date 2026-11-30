@@ -343,7 +343,12 @@ class _PromotionalBannerWrapperState extends State<_PromotionalBannerWrapper> {
     if (!_hasLink) return;
     switch (banner.linkType) {
       case 'internal':
-        context.push(banner.linkUrl!);
+        // Back from the session page (opened from the picture or "View
+        // Details"), re-read the button like the button path does: a student
+        // who registered there sees "View Details", not "Click here to
+        // register". Null for a banner that does not open a session.
+        final onReturn = widget.onSessionReturn;
+        context.push(banner.linkUrl!).whenComplete(() => onReturn?.call());
         break;
       case 'external':
         final url = Uri.parse(banner.linkUrl!);
