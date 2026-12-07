@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io' show Platform;
 import 'dart:math' as math;
 
@@ -111,6 +112,7 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
           _isLoading = false;
         });
         _checkDownloadedDocs();
+        _updateOutdatedCopies();
       }
     } catch (e) {
       if (!mounted) return;
@@ -142,11 +144,13 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
             pageCount: ebook.pages,
             fileSizeMb: ebook.ebookFileSizeMb,
             fileRevision: ebook.fileRevision,
+            fileUpdatedAt: ebook.fileUpdatedAt,
             addedAt: ebook.purchasedAt,
             isBookmarked: false,
           )).toList();
         });
         _checkDownloadedDocs();
+        _updateOutdatedCopies();
       }
     } catch (e) {
       debugPrint('Error loading purchased ebooks: $e');
@@ -163,7 +167,17 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
     format: item.fileFormat.toLowerCase(),
     isEbook: item.libraryId.startsWith('ebook_'),
     revision: item.fileRevision,
+    updatedAt: DateTime.tryParse(item.fileUpdatedAt ?? ''),
+    sizeMb: (item.fileSizeMb ?? 0) > 0 ? item.fileSizeMb : null,
   );
+
+  /// Fresh item data from the server: saved copies it shows to be outdated
+  /// are updated in the background, one at a time.
+  void _updateOutdatedCopies() {
+    unawaited(_readerFiles.updateOutdated(
+      [..._purchasedEbookItems, ..._libraryItems].map(_readerItem).toList(),
+    ));
+  }
 
   Future<void> _checkDownloadedDocs() async {
     final request = ++_downloadCheck;
@@ -181,16 +195,23 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
   Future<void> _downloadDocument(ReaderItem item) async {
     if (_downloadingDocs.containsKey(item.key)) return;
     setState(() => _downloadingDocs[item.key] = 0);
+    final updating = _downloads.containsKey(item.key);
     try {
-      await _readerFiles.save(item, onProgress: (progress) {
+      final saved = await _readerFiles.save(item, onProgress: (progress) {
         if (mounted) setState(() => _downloadingDocs[item.key] = progress);
       });
       if (mounted) {
-        showAppDialog(context, message: 'Saved for offline reading', type: AppDialogType.info);
+        showAppDialog(context,
+            message: !saved
+                ? 'Your offline copy is up to date'
+                : updating
+                    ? 'Offline copy updated'
+                    : 'Saved for offline reading',
+            type: AppDialogType.info);
       }
     } catch (error) {
       if (mounted) {
-        showAppDialog(context, message: friendlyErrorMessage(error, fallback: 'Could not save this file.'), type: AppDialogType.info);
+        showAppDialog(context, message: readerSaveErrorMessage(error), type: AppDialogType.info);
       }
     } finally {
       if (mounted) setState(() => _downloadingDocs.remove(item.key));
@@ -914,7 +935,10 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
     final downloaded = _downloads[readerItem.key];
     final updateAvailable = downloaded != null &&
         readerItem.revision != null && !downloaded.matches(readerItem);
+    // Saved here, or updated in the background (null: no progress known).
     final progress = _downloadingDocs[readerItem.key];
+    final busy = progress != null || _readerFiles.isUpdating(readerItem);
+    final brandColor = isDark ? AppColors.secondaryBlue : AppColors.primaryBlue;
     final inGrid = isTablet && hPadding == 0;
     final cardPad = isTablet ? 18.0 * scale : 16.0;
     final titleSize = isTablet ? 20.0 * scale : 16.0;
@@ -1000,25 +1024,32 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
                     ),
                   ],
                   const SizedBox(width: 4),
-                  if (progress != null)
+                  if (busy)
                     SizedBox(
                       width: 32,
                       height: 32,
                       child: Center(child: SizedBox.square(
                         dimension: 18,
-                        child: CircularProgressIndicator(value: progress, strokeWidth: 2),
+                        child: CircularProgressIndicator(
+                            value: progress == 0 ? null : progress,
+                            strokeWidth: 2,
+                            color: brandColor),
                       )),
                     )
                   else
                     IconButton(
-                      tooltip: updateAvailable ? 'Update offline copy'
+                      tooltip: updateAvailable ? 'Update available. Update offline copy'
                           : downloaded != null ? 'Saved offline' : 'Save for offline reading',
-                      icon: Icon(updateAvailable ? Icons.sync
+                      icon: Icon(updateAvailable ? Icons.system_update_alt
                           : downloaded != null ? Icons.download_done : Icons.download_outlined),
-                      color: downloaded != null && !updateAvailable
-                          ? AppColors.success : secondaryTextColor,
+                      color: updateAvailable
+                          ? brandColor
+                          : downloaded != null ? AppColors.success : secondaryTextColor,
                       onPressed: downloaded == null || updateAvailable
-                          ? () => _downloadDocument(readerItem) : null,
+                          ? () => _downloadDocument(readerItem)
+                          : () => ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text(
+                                  'Saved offline. Manage it in Downloads.'))),
                     ),
                 ],
               ),
@@ -1082,6 +1113,34 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
                       ),
                     ],
                   ),
+                  if (updateAvailable || (busy && downloaded != null))
+                    Tappable(
+                      onTap: busy ? null : () => _downloadDocument(readerItem),
+                      semanticLabel: busy
+                          ? 'Updating offline copy'
+                          : 'Update available. Update offline copy',
+                      excludeChildSemantics: true,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.system_update_alt,
+                            size: metaIconSize,
+                            color: brandColor,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            busy ? 'Updating…' : 'Update available',
+                            style: TextStyle(
+                              fontFamily: 'Poppins',
+                              fontWeight: FontWeight.w600,
+                              fontSize: metaSize,
+                              color: brandColor,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   if (item.fileSizeMb != null)
                     Row(
                       mainAxisSize: MainAxisSize.min,

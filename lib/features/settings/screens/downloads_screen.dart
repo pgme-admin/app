@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
@@ -30,8 +32,13 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     super.initState();
     _readerFiles.addListener(_loadReaderDownloads);
     _loadReaderDownloads();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) context.read<DownloadProvider>().loadDownloads();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      final downloads = context.read<DownloadProvider>();
+      await downloads.loadDownloads();
+      // Saved lectures not checked lately: is a newer one live? (Shown as
+      // "Update available"; never downloaded by itself.)
+      unawaited(downloads.checkForUpdates());
     });
   }
 
@@ -60,9 +67,31 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
       });
       if (mounted) _downloadMessage(saved ? 'Offline copy updated' : 'This copy is up to date.');
     } catch (error) {
-      if (mounted) _downloadMessage(friendlyErrorMessage(error, fallback: 'Could not update this download.'));
+      if (mounted) _downloadMessage(readerSaveErrorMessage(error));
     } finally {
       if (mounted) setState(() => _readerProgress.remove(item.key));
+    }
+  }
+
+  /// Replaces a saved lecture with the live one (the existing update), and
+  /// says how it went. A failure is reported by the provider's callback; a
+  /// cancel needs no message.
+  Future<void> _updateLecture(
+      DownloadProvider provider, OfflineVideoModel video) async {
+    final outcome = await provider.updateDownload(video);
+    if (!mounted) return;
+    switch (outcome) {
+      case DownloadOutcome.saved:
+        _downloadMessage('Offline lecture updated');
+      case DownloadOutcome.upToDate:
+        _downloadMessage('This lecture is up to date.');
+      case DownloadOutcome.busy:
+        _downloadMessage('Already updating');
+      case DownloadOutcome.paused:
+        _downloadMessage('Update paused. It continues when you return to the app.');
+      case DownloadOutcome.cancelled:
+      case DownloadOutcome.failed:
+        break;
     }
   }
 
@@ -86,7 +115,11 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     try {
       await _readerFiles.remove(item);
     } catch (error) {
-      if (mounted) _downloadMessage(friendlyErrorMessage(error, fallback: 'Could not delete this download.'));
+      if (mounted) {
+        _downloadMessage(error is ReaderFileBusy
+            ? error.message
+            : friendlyErrorMessage(error, fallback: 'Could not delete this download.'));
+      }
     }
   }
 
@@ -104,6 +137,9 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
               title: Text(download.item.title),
               subtitle: switch (_readerProgress[download.item.key]) {
                 final double progress => LinearProgressIndicator(value: progress),
+                // Updated in the background (opened, or from Your Notes).
+                null when _readerFiles.isUpdating(download.item) =>
+                  const LinearProgressIndicator(),
                 null => null,
               },
               onTap: () => context.pushNamed(
@@ -116,7 +152,8 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
               ),
               trailing: PopupMenuButton<bool>(
                 tooltip: 'Manage download',
-                enabled: !_readerProgress.containsKey(download.item.key),
+                enabled: !_readerProgress.containsKey(download.item.key) &&
+                    !_readerFiles.isUpdating(download.item),
                 onSelected: (update) => update ? _updateReader(download.item) : _removeReader(download.item),
                 itemBuilder: (_) => const [
                   PopupMenuItem(value: true, child: Text('Check for update')),
@@ -160,6 +197,39 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
 
   Future<void> _confirmDelete(
       DownloadProvider provider, OfflineVideoModel video) async {
+    if (provider.isDownloading(video.videoId)) {
+      // The saved lecture is being updated: deleting stops the update too.
+      final stop = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Update in progress'),
+          content: Text(
+              '"${video.title}" is being updated. Cancel the update and delete the download?'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Keep updating'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Cancel and delete',
+                  style: TextStyle(color: Colors.red)),
+            ),
+          ],
+        ),
+      );
+      if (stop != true) return;
+      final deleted =
+          await provider.deleteDownload(video.videoId, cancelRunning: true);
+      if (mounted) {
+        showAppDialog(context,
+            message: deleted
+                ? '${video.title} deleted'
+                : 'Could not delete it yet. Try again in a moment.',
+            type: AppDialogType.info);
+      }
+      return;
+    }
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -180,9 +250,13 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     );
 
     if (confirmed == true) {
-      await provider.deleteDownload(video.videoId);
+      final deleted = await provider.deleteDownload(video.videoId);
       if (mounted) {
-        showAppDialog(context, message: '${video.title} deleted', type: AppDialogType.info);
+        showAppDialog(context,
+            message: deleted
+                ? '${video.title} deleted'
+                : 'This lecture is being updated. Delete it when the update finishes.',
+            type: AppDialogType.info);
       }
     }
   }
@@ -968,6 +1042,8 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     required Color secondaryTextColor,
     required Color iconColor,
   }) {
+    final updating = downloadProvider.isDownloading(video.videoId);
+    final brandColor = isDark ? AppColors.secondaryBlue : AppColors.primaryBlue;
     final thumbnailSize = isTablet ? 90.0 : 72.0;
     final titleSize = isTablet ? 16.0 : 14.0;
     final metaSize = isTablet ? 14.0 : 12.0;
@@ -1067,32 +1143,63 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                       color: secondaryTextColor.withValues(alpha: 0.7),
                     ),
                   ),
+                  if (updating || video.updateAvailable) ...[
+                    SizedBox(height: isTablet ? 6 : 4),
+                    Tappable(
+                      onTap: updating ? null : () => _updateLecture(downloadProvider, video),
+                      semanticLabel: updating
+                          ? 'Updating lecture'
+                          : 'Update available. Update download',
+                      excludeChildSemantics: true,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.system_update_alt,
+                              size: metaSize + 4, color: brandColor),
+                          const SizedBox(width: 4),
+                          Text(
+                            updating ? 'Updating…' : 'Update available',
+                            style: TextStyle(
+                              fontFamily: 'Poppins',
+                              fontWeight: FontWeight.w600,
+                              fontSize: metaSize,
+                              color: brandColor,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
 
             Tappable(
-              onTap: () async {
-                await downloadProvider.updateDownload(video);
-                if (mounted && !downloadProvider.hasFailed(video.videoId) &&
-                    !downloadProvider.isPaused(video.videoId)) {
-                  final saved = downloadProvider.getOfflineVideo(video.videoId);
-                  if (saved != null) {
-                    _downloadMessage(saved.fileName == video.fileName
-                        ? 'This copy is up to date.' : 'Offline lecture updated');
-                  }
-                }
-              },
-              semanticLabel: 'Check for lecture update',
+              onTap: updating ? null : () => _updateLecture(downloadProvider, video),
+              semanticLabel: video.updateAvailable
+                  ? 'Update lecture download'
+                  : 'Check for lecture update',
               excludeChildSemantics: true,
-              child: const Padding(
-                padding: EdgeInsets.all(6),
-                child: Icon(Icons.sync, size: 22),
+              child: Padding(
+                padding: const EdgeInsets.all(6),
+                child: updating
+                    ? SizedBox.square(
+                        dimension: 22,
+                        child: Center(
+                          child: SizedBox.square(
+                            dimension: 18,
+                            child: CircularProgressIndicator(
+                                strokeWidth: 2, color: brandColor),
+                          ),
+                        ),
+                      )
+                    : Icon(Icons.sync,
+                        size: 22,
+                        color: video.updateAvailable ? brandColor : null),
               ),
             ),
             Tappable(
-              onTap: () => downloadProvider.isDownloading(video.videoId)
-                  ? null : _confirmDelete(downloadProvider, video),
+              onTap: () => _confirmDelete(downloadProvider, video),
               semanticLabel: 'Delete download',
               excludeChildSemantics: true,
               child: Padding(

@@ -18,7 +18,14 @@ class OfflineVideoModel {
   /// download itself counts). Null for older downloads: [downloadedAt] is
   /// used instead.
   final DateTime? verifiedAt;
+
+  /// Which file this copy is (the server's file revision). Null for copies
+  /// saved before revisions existed (app 2.0.8 and earlier).
   final String? fileRevision;
+
+  /// The server said a newer lecture replaced this one (the student updates
+  /// it with one tap; lectures are never downloaded again by themselves).
+  final bool updateAvailable;
 
   OfflineVideoModel({
     required this.videoId,
@@ -34,13 +41,24 @@ class OfflineVideoModel {
     this.userId,
     this.verifiedAt,
     this.fileRevision,
+    this.updateAvailable = false,
   });
 
   String get fileName => filePath.endsWith('/video_${videoId}_update.mp4')
       ? 'video_${videoId}_update.mp4' : 'video_$videoId.mp4';
 
-  bool isOlderThan(String? currentRevision) =>
-      currentRevision != null && currentRevision != fileRevision;
+  /// Whether the server's live lecture ([currentRevision], put live at
+  /// [fileUpdatedAt]) is newer than this copy. A copy saved without a
+  /// revision is the live lecture unless the server knows it was replaced
+  /// after this copy was downloaded. No revision from the server (an older
+  /// server, or no answer): nothing is known to be newer.
+  bool isOlderThan(String? currentRevision, {DateTime? fileUpdatedAt}) {
+    if (currentRevision == null) return false;
+    if (fileRevision == null) {
+      return fileUpdatedAt != null && fileUpdatedAt.isAfter(downloadedAt);
+    }
+    return currentRevision != fileRevision;
+  }
 
   /// The last time access was confirmed (the download, or a later check).
   DateTime get lastConfirmedAt => verifiedAt ?? downloadedAt;
@@ -65,7 +83,12 @@ class OfflineVideoModel {
     return '${fileSizeMb.toStringAsFixed(1)} MB';
   }
 
-  OfflineVideoModel copyWith({String? userId, DateTime? verifiedAt}) =>
+  OfflineVideoModel copyWith({
+    String? userId,
+    DateTime? verifiedAt,
+    String? fileRevision,
+    bool? updateAvailable,
+  }) =>
       OfflineVideoModel(
         videoId: videoId,
         title: title,
@@ -79,7 +102,8 @@ class OfflineVideoModel {
         seriesName: seriesName,
         userId: userId ?? this.userId,
         verifiedAt: verifiedAt ?? this.verifiedAt,
-        fileRevision: fileRevision,
+        fileRevision: fileRevision ?? this.fileRevision,
+        updateAvailable: updateAvailable ?? this.updateAvailable,
       );
 
   Map<String, dynamic> toJson() => {
@@ -96,6 +120,7 @@ class OfflineVideoModel {
         if (userId != null) 'userId': userId,
         if (verifiedAt != null) 'verifiedAt': verifiedAt!.toIso8601String(),
         if (fileRevision != null) 'fileRevision': fileRevision,
+        if (updateAvailable) 'updateAvailable': true,
       };
 
   factory OfflineVideoModel.fromJson(Map<String, dynamic> json) =>
@@ -113,6 +138,7 @@ class OfflineVideoModel {
         userId: json['userId'] as String?,
         verifiedAt: DateTime.tryParse(json['verifiedAt'] as String? ?? ''),
         fileRevision: json['fileRevision'] as String?,
+        updateAvailable: json['updateAvailable'] == true,
       );
 }
 
@@ -140,6 +166,9 @@ enum OfflineAccessCheck {
   /// No answer (offline, timeout, server error).
   unknown,
 }
+
+/// The server's answer about a saved lecture that is already playing.
+enum SavedLectureCheck { keepPlaying, stop, offerUpdate }
 
 /// Rules for playing downloaded videos. A download is a copy of paid
 /// content, so it must not stay playable for ever once access has ended,
@@ -187,6 +216,28 @@ class OfflinePlaybackPolicy {
         return false;
       case OfflineAccessCheck.unknown:
         return offline == OfflinePlay.allowed;
+    }
+  }
+
+  /// What to do with a saved lecture that is already playing (started within
+  /// the offline allowance) once the server answers: a "no" stops it, and a
+  /// newer lecture on the server is offered as an update while this one
+  /// keeps playing.
+  static SavedLectureCheck afterCheck(
+    OfflineVideoModel saved, {
+    required OfflineAccessCheck result,
+    String? fileRevision,
+    DateTime? fileUpdatedAt,
+  }) {
+    switch (result) {
+      case OfflineAccessCheck.denied:
+        return SavedLectureCheck.stop;
+      case OfflineAccessCheck.unknown:
+        return SavedLectureCheck.keepPlaying;
+      case OfflineAccessCheck.allowed:
+        return saved.isOlderThan(fileRevision, fileUpdatedAt: fileUpdatedAt)
+            ? SavedLectureCheck.offerUpdate
+            : SavedLectureCheck.keepPlaying;
     }
   }
 

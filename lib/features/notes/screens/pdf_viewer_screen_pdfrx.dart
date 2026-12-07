@@ -927,11 +927,20 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
       final savedPage = (progress['page_number'] as num?)?.toInt() ?? 1;
       if (savedPage > 1 && mounted) {
         await Future.delayed(const Duration(milliseconds: 300));
-        if (mounted) {
-          // Immediate jump: an animated jump can be cancelled by a viewport
-          // resize (keyboard / insets settling) and land on the wrong page.
-          _goToPageWhole(savedPage, duration: Duration.zero);
+        // The viewer may still be laying out: wait for it rather than let
+        // the jump do nothing, after which page 1 would be saved over the
+        // restored position (a new edition opens at the previous edition's
+        // page, kept by the server).
+        // Up to 10 s (slow phones, large files); still not ready: the page
+        // is not saved this time rather than page 1 written over it.
+        for (var i = 0; i < 100 && mounted && !_pdfController.isReady; i++) {
+          await Future.delayed(const Duration(milliseconds: 100));
         }
+        if (!mounted || !_pdfController.isReady) return;
+        // Immediate jump: an animated jump can be cancelled by a viewport
+        // resize (keyboard / insets settling) and land on the wrong page.
+        // Clamped to this edition's pages.
+        _goToPageWhole(savedPage, duration: Duration.zero);
       }
       // Only now may the current page be saved: after a failed fetch
       // (offline, timeout) saving would overwrite the real position with

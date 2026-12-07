@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -5,7 +6,9 @@ import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pgme/core/services/download_service.dart';
+import 'package:pgme/core/services/ebook_access_service.dart';
 import 'package:pgme/core/services/reader_files_service.dart';
+import 'package:pgme/core/utils/epub_file.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'download_test_server.dart';
@@ -20,7 +23,9 @@ void main() {
   late Directory dir;
   late ReaderFilesService service;
   late Map<String, dynamic> file;
+  late Map<String, Map<String, dynamic>> files;
   late String userId;
+  late List<String> notesSent;
   DioException? failure;
 
   DioException serverError(int status) {
@@ -54,12 +59,15 @@ void main() {
       'title': item.title,
     };
     failure = null;
+    files = {};
+    notesSent = [];
     service = ReaderFilesService(
       currentUser: () async => userId,
-      fetchFile: (_) async {
+      fetchFile: (item) async {
         if (failure case final error?) throw error;
-        return file;
+        return files[item.key] ?? file;
       },
+      syncNotes: (user, id) async => notesSent.add('$user|$id'),
     );
     DownloadService().downloadDio.httpClientAdapter = FileServer(pdf);
   });
@@ -133,4 +141,306 @@ void main() {
     failure = null;
     expect((await service.open(item)).localPath, isNotNull);
   });
+  // ── Copies saved by app 2.0.8 and earlier (no revision) ─────────────
+
+  Directory downloadsDir() =>
+      Directory('${dir.path}/pgme_downloads')..createSync(recursive: true);
+
+  String iso(DateTime time) => time.toUtc().toIso8601String();
+
+  test('legacy rule: download time first, then size, else current', () {
+    final saved = DateTime(2026, 11, 20);
+    expect(legacyCopyIsCurrent(downloadedAt: saved), isTrue);
+    expect(
+        legacyCopyIsCurrent(
+            downloadedAt: saved, fileUpdatedAt: DateTime(2026, 11, 19)),
+        isTrue);
+    expect(
+        legacyCopyIsCurrent(
+            downloadedAt: saved, fileUpdatedAt: DateTime(2026, 11, 21)),
+        isFalse);
+    // The size decides only without a download time.
+    expect(
+        legacyCopyIsCurrent(
+            downloadedAt: saved,
+            fileUpdatedAt: DateTime(2026, 11, 19),
+            localMb: 1,
+            serverMb: 9),
+        isTrue);
+    expect(legacyCopyIsCurrent(localMb: 4.31, serverMb: 4.32), isTrue);
+    expect(legacyCopyIsCurrent(localMb: 4.31, serverMb: 4.40), isFalse);
+    expect(legacyCopyIsCurrent(serverMb: 4.40), isTrue);
+    expect(legacyCopyIsCurrent(), isTrue);
+  });
+
+  test(
+      'a 2.0.8 PDF download opens offline, is listed, and is recorded as the '
+      'live edition where it is when the server shows it is current',
+      () async {
+    final legacy = File('${downloadsDir().path}/ebook_book1.pdf')
+      ..writeAsBytesSync(pdf);
+    offline();
+    final opened = await service.open(item);
+    expect(opened.localPath, legacy.path);
+    expect((await service.downloads()).single.fileName, 'ebook_book1.pdf');
+
+    failure = null;
+    file['file_updated_at'] =
+        iso(legacy.lastModifiedSync().subtract(const Duration(days: 1)));
+    final online = await service.open(item);
+    expect(online.localPath, legacy.path);
+    expect(online.updateAvailable, isFalse);
+    expect(online.download!.item.revision, 'a' * 64);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('reader_download_u1_ebook_book1'),
+        contains('"fileName":"ebook_book1.pdf"'));
+    expect(legacy.existsSync(), isTrue);
+
+    // Later checks compare revisions.
+    offline();
+    expect((await service.open(item)).localPath, legacy.path);
+    failure = null;
+    file['file_revision'] = 'b' * 64;
+    expect((await service.open(item)).updateAvailable, isTrue);
+  });
+
+  test(
+      'a 2.0.8 copy replaced after it was downloaded is updated once, on '
+      'opening, and kept until the new edition is verified', () async {
+    final legacy = File('${downloadsDir().path}/ebook_book1.pdf')
+      ..writeAsBytesSync(pdf)
+      ..setLastModifiedSync(DateTime.now().subtract(const Duration(days: 10)));
+    file['file_updated_at'] =
+        iso(DateTime.now().subtract(const Duration(days: 2)));
+    final latest = await service.open(item);
+    expect(latest.updateAvailable, isTrue);
+    expect(latest.localPath, isNull);
+
+    DownloadService().downloadDio.httpClientAdapter =
+        FileServer(Uint8List.fromList('<html>sign in</html>'.codeUnits))
+          ..contentType = 'application/octet-stream';
+    await expectLater(service.saveOpened(latest), throwsFormatException);
+    expect(legacy.existsSync(), isTrue);
+    offline();
+    expect((await service.open(item)).localPath, legacy.path);
+
+    final second =
+        Uint8List.fromList('%PDF-1.7\nsecond edition\n%%EOF'.codeUnits);
+    DownloadService().downloadDio.httpClientAdapter = FileServer(second);
+    final updated = await service.saveOpened(latest);
+    expect(File(updated.localPath!).readAsBytesSync(), second);
+    expect(updated.updateAvailable, isFalse);
+    expect(legacy.existsSync(), isFalse);
+    expect(notesSent, ['u1|book1']);
+    expect((await service.open(item)).localPath, updated.localPath);
+  });
+
+  test('a 2.0.8 EPUB with no replacement time on the server is current',
+      () async {
+    const book = ReaderItem(
+        id: 'book1', title: 'Course book', format: 'epub', isEbook: true);
+    final name = epubDownloadFileName('u1', 'book1', isDocument: false);
+    final legacy = File('${downloadsDir().path}/$name')..writeAsBytesSync(epub);
+    file = {
+      'url': 'https://files.example/book-one.epub?signature=x',
+      'file_format': 'epub',
+      'file_revision': 'c' * 64,
+      'file_updated_at': null,
+      'file_size_mb': 9.5,
+    };
+    final opened = await service.open(book);
+    expect(opened.localPath, legacy.path);
+    expect(opened.updateAvailable, isFalse);
+    expect(opened.download!.matches(opened.item), isTrue);
+  });
+
+  test('a refusal still blocks a 2.0.8 PDF offline', () async {
+    File('${downloadsDir().path}/ebook_book1.pdf').writeAsBytesSync(pdf);
+    failure = serverError(403);
+    await expectLater(service.open(item), throwsA(isA<DioException>()));
+    offline();
+    await expectLater(service.open(item), throwsA(isA<DioException>()));
+  });
+
+  test('item data from a list judges 2.0.8 copies without opening them',
+      () async {
+    final legacy = File('${downloadsDir().path}/doc_d1.pdf')
+      ..writeAsBytesSync(pdf)
+      ..setLastModifiedSync(DateTime.now().subtract(const Duration(days: 3)));
+    ReaderItem listed(DateTime? updatedAt) => ReaderItem(
+        id: 'd1',
+        title: 'Anatomy notes',
+        format: 'pdf',
+        revision: 'd' * 64,
+        updatedAt: updatedAt);
+    final outdated = listed(DateTime.now().subtract(const Duration(days: 1)));
+    final stale = (await service.downloads(known: [outdated])).single;
+    expect(stale.matches(outdated), isFalse);
+    expect(legacy.existsSync(), isTrue);
+
+    final current = listed(DateTime.now().subtract(const Duration(days: 5)));
+    final adopted = (await service.downloads(known: [current])).single;
+    expect(adopted.matches(current), isTrue);
+    expect(adopted.fileName, 'doc_d1.pdf');
+    expect(adopted.item.title, 'Anatomy notes');
+  });
+
+  // ── Automatic and background updates ────────────────────────────────
+
+  test(
+      'item lists update outdated copies in the background, one at a time, '
+      'and leave current ones alone', () async {
+    expect(await service.save(item), isTrue);
+    final note = File('${downloadsDir().path}/doc_d1.pdf')
+      ..writeAsBytesSync(pdf);
+    const noteItem =
+        ReaderItem(id: 'd1', title: 'Anatomy notes', format: 'pdf');
+    files[noteItem.key] = {
+      'url': 'https://files.example/notes.pdf?signature=x',
+      'file_format': 'pdf',
+      'file_revision': 'e' * 64,
+    };
+    file = {
+      'url': 'https://files.example/book-two.pdf?signature=new',
+      'file_format': 'pdf',
+      'file_revision': 'b' * 64,
+    };
+    final second =
+        Uint8List.fromList('%PDF-1.7\nsecond edition\n%%EOF'.codeUnits);
+    final server = FileServer(second);
+    DownloadService().downloadDio.httpClientAdapter = server;
+
+    await service.updateOutdated([
+      const ReaderItem(
+          id: 'book1',
+          title: 'Course book',
+          format: 'pdf',
+          isEbook: true,
+          revision: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'),
+      const ReaderItem(
+          id: 'd1',
+          title: 'Anatomy notes',
+          format: 'pdf',
+          revision: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'),
+    ]);
+    expect(server.requests, hasLength(1));
+    offline();
+    expect(File((await service.open(item)).localPath!).readAsBytesSync(),
+        second);
+    expect((await service.open(noteItem)).localPath, note.path);
+    expect(note.existsSync(), isTrue);
+  });
+
+  test('a background update stops quietly when the server cannot be reached',
+      () async {
+    expect(await service.save(item), isTrue);
+    offline();
+    await service.updateOutdated([
+      ReaderItem(
+          id: 'book1',
+          title: 'Course book',
+          format: 'pdf',
+          isEbook: true,
+          revision: 'b' * 64),
+    ]);
+    expect(File((await service.open(item)).localPath!).readAsBytesSync(), pdf);
+
+    // Not given up: back online, the next list load updates it.
+    failure = null;
+    file = {
+      'url': 'https://files.example/book-two.pdf?signature=new',
+      'file_format': 'pdf',
+      'file_revision': 'b' * 64,
+    };
+    final second =
+        Uint8List.fromList('%PDF-1.7\nsecond edition\n%%EOF'.codeUnits);
+    DownloadService().downloadDio.httpClientAdapter = FileServer(second);
+    await service.updateOutdated([
+      ReaderItem(
+          id: 'book1',
+          title: 'Course book',
+          format: 'pdf',
+          isEbook: true,
+          revision: 'b' * 64),
+    ]);
+    offline();
+    expect(File((await service.open(item)).localPath!).readAsBytesSync(),
+        second);
+  });
+
+  test(
+      'a second update of the same item says it is already updating; delete '
+      'waits; unfinished parts are cleaned except the one being written',
+      () async {
+    final held = _HeldServer(FileServer(pdf));
+    DownloadService().downloadDio.httpClientAdapter = held;
+    final first = service.save(item);
+    await held.started.future;
+    expect(service.isUpdating(item), isTrue);
+    await expectLater(
+        service.save(item),
+        throwsA(isA<ReaderFileBusy>()
+            .having((e) => e.message, 'message', 'Already updating')));
+    await expectLater(service.remove(item), throwsA(isA<ReaderFileBusy>()));
+
+    final downloads = downloadsDir().path;
+    final active = File('$downloads/reader_u1_ebook_book1_${'a' * 64}.pdf.part')
+      ..writeAsBytesSync([1]);
+    final stale = [
+      File('$downloads/reader_u1_doc_d9_${'f' * 64}.epub.part'),
+      File('$downloads/reader_u1_doc_d9_${'f' * 64}.epub.part.json'),
+      File('$downloads/doc_d2.pdf.part'),
+      File('$downloads/u1_ebook_b2.epub.part'),
+    ];
+    for (final part in stale) {
+      part.writeAsBytesSync([1]);
+    }
+    final video = File('$downloads/video_v1.mp4.part')..writeAsBytesSync([1]);
+    await service.removeStalePartials();
+    expect(active.existsSync(), isTrue);
+    expect(video.existsSync(), isTrue);
+    for (final part in stale) {
+      expect(part.existsSync(), isFalse, reason: part.path);
+    }
+
+    held.release.complete();
+    expect(await first, isTrue);
+    expect(service.isUpdating(item), isFalse);
+    await service.whenIdle(item);
+    await service.remove(item);
+    expect(await service.downloads(), isEmpty);
+  });
+
+  test('save errors are told plainly', () {
+    expect(readerSaveErrorMessage(const ReaderFileBusy()), 'Already updating');
+    expect(readerSaveErrorMessage(StateError('Sign in to open this resource.')),
+        'Sign in to open this resource.');
+    expect(
+        readerSaveErrorMessage(DioException.connectionError(
+            requestOptions: RequestOptions(path: '/x'), reason: 'offline')),
+        contains('connection'));
+    expect(readerSaveErrorMessage(const FormatException('bad')),
+        contains('could not be read'));
+    expect(readerSaveErrorMessage(const NoConnectionException()),
+        contains('connection'));
+  });
+}
+
+/// Holds the file download until [release] completes.
+class _HeldServer implements HttpClientAdapter {
+  _HeldServer(this.inner);
+  final HttpClientAdapter inner;
+  final started = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<ResponseBody> fetch(RequestOptions options,
+      Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    if (!started.isCompleted) started.complete();
+    await release.future;
+    return inner.fetch(options, requestStream, cancelFuture);
+  }
+
+  @override
+  void close({bool force = false}) {}
 }

@@ -689,7 +689,8 @@ class EpubAnnotationStore extends ChangeNotifier {
           return;
         }
       }
-      final place = a.hasLocation ? await _placeFor(a.cfi) : null;
+      final place =
+          a.hasLocation ? await _placeFor(a.cfi) ?? _storedPlace(a) : null;
       if (a.removed) return;
       if (place != null) _measured(a, place);
       final note = a.note;
@@ -781,6 +782,22 @@ class EpubAnnotationStore extends ChangeNotifier {
     }
   }
 
+  /// Where [a] was measured before (kept with it on the device), for a save
+  /// sent with no reader open (see [syncAllEditions]).
+  EpubSavePlace? _storedPlace(EpubAnnotation a) {
+    if (pageOf != null || placeOf != null) return null;
+    if (a.page == null && a.chapterTitle == null && a.chapterHref == null) {
+      return null;
+    }
+    return EpubSavePlace(
+      page: a.page,
+      pageTotal: a.pageTotal,
+      layout: a.pageLayout,
+      chapterTitle: a.chapterTitle,
+      chapterHref: a.chapterHref,
+    );
+  }
+
   /// Keeps the place measured at saving on the annotation, for lists.
   void _measured(EpubAnnotation a, EpubSavePlace place) {
     final title = place.chapterTitle?.trim();
@@ -858,6 +875,60 @@ class EpubAnnotationStore extends ChangeNotifier {
   String get _prefsKey => 'epub_unsaved_notes_${userId}_$documentId$_editionSuffix';
 
   SharedPreferences? _prefs;
+
+  static final Map<String, Future<void>> _syncing = {};
+
+  /// Sends the changes kept on this device for every edition of a book,
+  /// each with its own edition. Changes are kept per edition and otherwise
+  /// only sent while that edition is open, so notes made offline in an
+  /// edition that has since been replaced would never reach the account.
+  /// [except]: editions a reader has open (its store sends them). Stops when
+  /// the server cannot be reached; nothing is removed from the device until
+  /// the server has it.
+  static Future<void> syncAllEditions({
+    required String userId,
+    required String documentId,
+    Set<String?> except = const {},
+    @visibleForTesting EpubAnnotationApi Function(String? edition)? api,
+  }) {
+    final key = '$userId|$documentId|${except.join(',')}';
+    return _syncing[key] ??=
+        _syncAll(userId, documentId, except, api).whenComplete(() {
+      _syncing.remove(key);
+    });
+  }
+
+  static Future<void> _syncAll(String userId, String documentId,
+      Set<String?> except, EpubAnnotationApi Function(String?)? api) async {
+    final prefs = await SharedPreferences.getInstance();
+    final base = 'epub_unsaved_notes_${userId}_$documentId';
+    final editions = <String?>[];
+    for (final key in prefs.getKeys()) {
+      if (key == base) {
+        editions.add(null);
+      } else if (key.startsWith('${base}_')) {
+        final edition = key.substring(base.length + 1);
+        if (RegExp(r'^[0-9a-f]{64}$').hasMatch(edition)) editions.add(edition);
+      }
+    }
+    for (final edition in editions) {
+      if (except.contains(edition)) continue;
+      final store = acquire(
+          documentId: documentId,
+          userId: userId,
+          readerEdition: edition,
+          api: api?.call(edition));
+      try {
+        // A list that cannot be loaded (offline, refused): nothing is sent.
+        if (!await store.load()) return;
+        await store.settle();
+      } catch (e) {
+        debugPrint('[EPUB] notes of an earlier edition not sent yet: $e');
+      } finally {
+        store.release();
+      }
+    }
+  }
 
   /// Text that only existed on this device when a new edition was published.
   static Future<List<String>> earlierLocalNotes({

@@ -292,6 +292,16 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
         if (!mounted || _isDisposed) return;
         if (downloadedPath != null && offline != OfflinePlay.otherAccount) {
           final downloads = context.read<DownloadProvider>();
+          if (offline == OfflinePlay.allowed) {
+            // Within the offline allowance the saved file plays at once (as
+            // in 2.0.8); the server is still asked: a "no" stops it, and a
+            // newer lecture is offered as an update.
+            await _playSaved(offlineVideo, downloadedPath);
+            if (_isDisposed || !mounted) return;
+            unawaited(_confirmLocalAccess(downloads, offlineVideo));
+            return;
+          }
+          // The allowance is used up: the server must say yes first.
           final check = await downloads.confirmAccess(widget.videoId);
           if (!mounted || _isDisposed) return;
           if (!OfflinePlaybackPolicy.mayPlay(offline, check.result)) {
@@ -301,17 +311,15 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
             });
             return;
           }
-          if (!offlineVideo.isOlderThan(check.fileRevision)) {
-            _videoUrl = downloadedPath;
-            _isLocalFile = true;
-            _videoTitle = offlineVideo.title;
-            _videoDurationSeconds = offlineVideo.durationSeconds;
-            await _loadLocalProgress();
-            _initializePlayer();
+          if (!offlineVideo.isOlderThan(check.fileRevision,
+              fileUpdatedAt: check.fileUpdatedAt)) {
+            await _playSaved(offlineVideo, downloadedPath);
             return;
           }
           ScaffoldMessenger.of(context).showSnackBar(SnackBar(
             content: const Text('Playing the updated lecture'),
+            // Goes away by itself (with an action it would stay over the video).
+            persist: false,
             action: SnackBarAction(
               label: 'Update download',
               onPressed: () => downloads.updateDownload(offlineVideo),
@@ -358,6 +366,59 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
         _error = e.toString().replaceAll('Exception: ', '');
         _isLoading = false;
       });
+    }
+  }
+
+  Future<void> _playSaved(OfflineVideoModel saved, String path) async {
+    debugPrint('VideoPlayer: using local file at $path');
+    _videoUrl = path;
+    _isLocalFile = true;
+    _videoTitle = saved.title;
+    _videoDurationSeconds = saved.durationSeconds;
+    // For local files: load progress from fast local sources only.
+    await _loadLocalProgress();
+    if (_isDisposed || !mounted) return;
+    _initializePlayer();
+  }
+
+  /// Asks the server about a download that is already playing. On a "no"
+  /// (access expired, revoked, video removed) the player stops; when a newer
+  /// lecture replaced it, it keeps playing and the update is offered.
+  Future<void> _confirmLocalAccess(
+      DownloadProvider downloads, OfflineVideoModel saved) async {
+    final check = await downloads.confirmAccess(widget.videoId);
+    if (_isDisposed || !mounted || !_isLocalFile) return;
+    switch (OfflinePlaybackPolicy.afterCheck(saved,
+        result: check.result,
+        fileRevision: check.fileRevision,
+        fileUpdatedAt: check.fileUpdatedAt)) {
+      case SavedLectureCheck.keepPlaying:
+        return;
+      case SavedLectureCheck.offerUpdate:
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: const Text('A newer version of this lecture is available'),
+          // Goes away by itself (with an action it would stay over the video).
+          persist: false,
+          action: SnackBarAction(
+            label: 'Update download',
+            onPressed: () => downloads.updateDownload(saved),
+          ),
+        ));
+        return;
+      case SavedLectureCheck.stop:
+        debugPrint('VideoPlayer: access ended for downloaded video, stopping');
+        final controller = _playerController;
+        if (_isFullscreen) controller?.exitFullScreen();
+        _removeFullscreenOverlay();
+        _playerController = null;
+        controller?.removeEventsListener(_onPlayerEvent);
+        controller?.pause();
+        controller?.dispose(forceDispose: true);
+        setState(() {
+          _isPlayerInitialized = false;
+          _error = _offlineRefusal(check);
+          _isLoading = false;
+        });
     }
   }
 
