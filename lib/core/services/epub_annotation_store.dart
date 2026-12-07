@@ -101,7 +101,10 @@ abstract class EpubAnnotationSyncApi implements EpubAnnotationApi {
 }
 
 class HighlightServiceApi implements EpubAnnotationSyncApi {
-  final HighlightService _service = HighlightService();
+  HighlightServiceApi({String? readerEdition})
+      : _service = HighlightService(readerEdition: readerEdition);
+
+  final HighlightService _service;
 
   EpubServerSync? _sync;
 
@@ -305,9 +308,10 @@ class EpubAnnotationStore extends ChangeNotifier {
   EpubAnnotationStore({
     required this.documentId,
     required this.userId,
+    this.readerEdition,
     EpubAnnotationApi? api,
     List<Duration>? retryDelays,
-  })  : _api = api ?? HighlightServiceApi(),
+  })  : _api = api ?? HighlightServiceApi(readerEdition: readerEdition),
         _retryDelays = retryDelays ??
             const [
               Duration(seconds: 5),
@@ -320,6 +324,9 @@ class EpubAnnotationStore extends ChangeNotifier {
   /// Null for a book that is not in the reader's library: nothing is saved.
   final String? documentId;
   final String userId;
+  final String? readerEdition;
+  String get _editionSuffix => readerEdition == null ? '' : '_$readerEdition';
+  String get _storeKey => '$userId|$documentId$_editionSuffix';
   final EpubAnnotationApi _api;
   final List<Duration> _retryDelays;
 
@@ -351,6 +358,7 @@ class EpubAnnotationStore extends ChangeNotifier {
   static EpubAnnotationStore acquire({
     required String? documentId,
     required String userId,
+    String? readerEdition,
     EpubAnnotationApi? api,
   }) {
     if (documentId == null) {
@@ -358,9 +366,9 @@ class EpubAnnotationStore extends ChangeNotifier {
         .._readers = 1;
     }
     final store = _open.putIfAbsent(
-        '$userId|$documentId',
+        '$userId|$documentId${readerEdition == null ? '' : '_$readerEdition'}',
         () => EpubAnnotationStore(
-            documentId: documentId, userId: userId, api: api));
+            documentId: documentId, userId: userId, readerEdition: readerEdition, api: api));
     store._readers++;
     return store;
   }
@@ -378,8 +386,7 @@ class EpubAnnotationStore extends ChangeNotifier {
 
   void _dropWhenIdle() {
     if (_readers > 0 || _busy) return;
-    if (_open['$userId|$documentId'] == this)
-      _open.remove('$userId|$documentId');
+    if (_open[_storeKey] == this) _open.remove(_storeKey);
   }
 
   bool get _busy => _all.any((a) => a.saving != null) || _loading != null;
@@ -848,9 +855,47 @@ class EpubAnnotationStore extends ChangeNotifier {
 
   // ── Loading ───────────────────────────────────────────────────────
 
-  String get _prefsKey => 'epub_unsaved_notes_${userId}_$documentId';
+  String get _prefsKey => 'epub_unsaved_notes_${userId}_$documentId$_editionSuffix';
 
   SharedPreferences? _prefs;
+
+  /// Text that only existed on this device when a new edition was published.
+  static Future<List<String>> earlierLocalNotes({
+    required String userId,
+    required String documentId,
+    required String edition,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final pendingKey = 'epub_unsaved_notes_${userId}_$documentId';
+    final draftsKey = 'epub_note_drafts_${userId}_$documentId';
+    final notes = <String>{};
+    for (final key in prefs.getKeys()) {
+      final pending = key == pendingKey || key.startsWith('${pendingKey}_');
+      final draft = key == draftsKey || key.startsWith('${draftsKey}_');
+      if ((!pending && !draft) || key.endsWith('_$edition') || key.endsWith('_unreadable')) continue;
+      try {
+        final value = jsonDecode(prefs.getString(key) ?? '{}') as Map;
+        if (pending) {
+          for (final raw in value['items'] as List) {
+            final annotation = EpubAnnotation.fromJson(raw);
+            if (annotation == null || annotation.removed) continue;
+            final text = annotation.note ?? annotation.text;
+            if (text.trim().isNotEmpty) notes.add(text);
+          }
+        } else {
+          for (final row in value.values) {
+            final text = row['text'];
+            if (text is String && text.trim().isNotEmpty) notes.add(text);
+          }
+        }
+      } on FormatException {
+        continue;
+      } on TypeError {
+        continue;
+      }
+    }
+    return notes.toList();
+  }
 
   /// Brings back what was not saved the last time the book was open. Call
   /// once, before [load].
@@ -1151,7 +1196,7 @@ class EpubAnnotationStore extends ChangeNotifier {
             })));
   }
 
-  String get _draftsKey => 'epub_note_drafts_${userId}_$documentId';
+  String get _draftsKey => 'epub_note_drafts_${userId}_$documentId$_editionSuffix';
 
   void _restoreDrafts(SharedPreferences prefs) {
     final raw = prefs.getString(_draftsKey);

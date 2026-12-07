@@ -57,8 +57,10 @@ import 'package:pgme/features/settings/screens/privacy_policy_screen.dart';
 import 'package:pgme/features/settings/screens/refund_policy_screen.dart';
 import 'package:pgme/features/settings/screens/downloads_screen.dart';
 import 'package:pgme/core/utils/pdf_engine_policy.dart';
+import 'package:pgme/core/services/reader_files_service.dart';
 import 'package:pgme/features/notes/screens/ebook_sample_screen.dart';
 import 'package:pgme/features/notes/screens/epub_viewer_screen.dart';
+import 'package:pgme/features/notes/widgets/versioned_reader.dart';
 import 'package:pgme/features/auth/screens/map_address_picker_screen.dart';
 import 'package:provider/provider.dart';
 import 'package:pgme/core/providers/mini_player_provider.dart';
@@ -591,8 +593,12 @@ class AppRouter {
               final source = state.uri.queryParameters['source'];
               return _page(
                 state,
-                PdfEnginePolicy.buildReader(
-                    documentId: documentId, pdfUrl: pdfUrl, title: title, source: source),
+                documentId == null
+                    ? PdfEnginePolicy.buildReader(pdfUrl: pdfUrl, title: title)
+                    : VersionedReader(item: ReaderItem(
+                        id: documentId, title: title, format: 'pdf',
+                        isEbook: source == 'ebook',
+                      )),
                 iosSwipeBack: false,
               );
             },
@@ -609,7 +615,12 @@ class AppRouter {
               final title = state.uri.queryParameters['title'] ?? 'Reader';
               return _page(
                 state,
-                EpubViewerScreen(documentId: documentId, epubUrl: epubUrl, source: source, title: title),
+                documentId == null
+                    ? EpubViewerScreen(epubUrl: epubUrl, title: title)
+                    : VersionedReader(item: ReaderItem(
+                        id: documentId, title: title, format: 'epub',
+                        isEbook: source != 'document',
+                      )),
                 iosSwipeBack: false,
               );
             },

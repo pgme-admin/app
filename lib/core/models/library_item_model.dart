@@ -20,6 +20,9 @@ class LibraryItemModel {
   @JsonKey(name: 'file_url')
   final String? fileUrl;
 
+  @JsonKey(name: 'file_revision')
+  final String? fileRevision;
+
   @JsonKey(name: 'page_count')
   final int? pageCount;
 
@@ -50,6 +53,7 @@ class LibraryItemModel {
     this.description,
     this.fileFormat = 'pdf',
     this.fileUrl,
+    this.fileRevision,
     this.pageCount,
     this.previewUrl,
     this.fileSizeMb,
@@ -73,6 +77,7 @@ class LibraryItemModel {
       description: description,
       fileFormat: fileFormat,
       fileUrl: fileUrl,
+      fileRevision: fileRevision,
       pageCount: pageCount,
       previewUrl: previewUrl,
       fileSizeMb: fileSizeMb,

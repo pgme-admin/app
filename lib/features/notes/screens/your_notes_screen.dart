@@ -1,4 +1,4 @@
-import 'dart:io';
+import 'dart:io' show Platform;
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -8,14 +8,9 @@ import 'package:pgme/core/providers/mini_player_provider.dart';
 import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/models/library_item_model.dart';
-import 'package:pgme/core/constants/api_constants.dart';
-import 'package:pgme/core/services/api_service.dart';
 import 'package:pgme/core/services/dashboard_service.dart';
-import 'package:pgme/core/services/download_service.dart';
-import 'package:pgme/core/services/storage_service.dart';
-import 'package:pgme/core/utils/epub_file.dart';
+import 'package:pgme/core/services/reader_files_service.dart';
 import 'package:pgme/core/services/ebook_access_service.dart';
-import 'package:pgme/core/services/pdf_cache_service.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
 import 'package:pgme/features/home/providers/dashboard_provider.dart';
@@ -33,7 +28,7 @@ class YourNotesScreen extends StatefulWidget {
 class _YourNotesScreenState extends State<YourNotesScreen> {
   final DashboardService _dashboardService = DashboardService();
   final EbookAccessService _ebookAccessService = EbookAccessService();
-  final DownloadService _downloadService = DownloadService();
+  final _readerFiles = ReaderFilesService.shared;
   List<LibraryItemModel> _libraryItems = [];
   List<LibraryItemModel> _purchasedEbookItems = [];
   bool _isLoading = true;
@@ -43,18 +38,21 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
   String _searchQuery = '';
 
   // Download tracking
-  final Set<String> _downloadedDocIds = {};
+  Map<String, SavedReaderFile> _downloads = {};
+  int _downloadCheck = 0;
   final Map<String, double> _downloadingDocs = {}; // itemId → progress 0.0-1.0
 
   @override
   void initState() {
     super.initState();
+    _readerFiles.addListener(_checkDownloadedDocs);
     _loadLibrary();
     _loadPurchasedEbooks();
   }
 
   @override
   void dispose() {
+    _readerFiles.removeListener(_checkDownloadedDocs);
     _searchController.dispose();
     super.dispose();
   }
@@ -143,6 +141,7 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
             fileFormat: ebook.ebookFileFormat ?? 'pdf',
             pageCount: ebook.pages,
             fileSizeMb: ebook.ebookFileSizeMb,
+            fileRevision: ebook.fileRevision,
             addedAt: ebook.purchasedAt,
             isBookmarked: false,
           )).toList();
@@ -154,168 +153,59 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
     }
   }
 
-  /// Check which documents are already downloaded
+  Future<void> _refresh() async {
+    await Future.wait([_loadLibrary(refresh: true), _loadPurchasedEbooks()]);
+  }
+
+  ReaderItem _readerItem(LibraryItemModel item) => ReaderItem(
+    id: item.documentId,
+    title: item.title,
+    format: item.fileFormat.toLowerCase(),
+    isEbook: item.libraryId.startsWith('ebook_'),
+    revision: item.fileRevision,
+  );
+
   Future<void> _checkDownloadedDocs() async {
-    final userId = await StorageService().getUserId();
-    for (final item in _libraryItems) {
-      final fileName = item.fileFormat.toLowerCase() == 'epub'
-          ? (userId == null ? null : epubDownloadFileName(
-              userId, item.documentId, isDocument: true))
-          : 'doc_${item.documentId}.${item.fileFormat.toLowerCase()}';
-      if (fileName == null) continue;
-      final path = await _downloadService.getDownloadedPath(fileName);
-      final downloaded = path != null &&
-          (item.fileFormat.toLowerCase() != 'epub' || await isEpubArchive(File(path)));
-      if (downloaded) _downloadedDocIds.add(item.documentId);
-    }
-    for (final item in _purchasedEbookItems) {
-      final fileName = item.fileFormat.toLowerCase() == 'epub'
-          ? (userId == null ? null : epubDownloadFileName(
-              userId, item.documentId, isDocument: false))
-          : 'ebook_${item.documentId}.${item.fileFormat.toLowerCase()}';
-      if (fileName == null) continue;
-      final path = await _downloadService.getDownloadedPath(fileName);
-      final downloaded = path != null &&
-          (item.fileFormat.toLowerCase() != 'epub' || await isEpubArchive(File(path)));
-      if (downloaded) _downloadedDocIds.add(item.documentId);
-    }
-    if (mounted) setState(() {});
-  }
-
-  /// Download a document (library item or ebook)
-  Future<void> _downloadDocument(LibraryItemModel item) async {
-    final docId = item.documentId;
-    if (_downloadingDocs.containsKey(docId) || _downloadedDocIds.contains(docId)) return;
-
-    setState(() {
-      _downloadingDocs[docId] = 0.0;
-    });
-
+    final request = ++_downloadCheck;
     try {
-      String url;
-      String fileName;
-      final userId = item.fileFormat.toLowerCase() == 'epub'
-          ? await StorageService().getUserId() : null;
-      if (item.fileFormat.toLowerCase() == 'epub' && userId == null) {
-        throw StateError('Sign in to download this e-book');
-      }
-
-      if (_isEbookItem(item)) {
-        final data = await _ebookAccessService.getEbookViewUrl(docId);
-        url = data['url'] as String;
-        fileName = item.fileFormat.toLowerCase() == 'epub'
-            ? epubDownloadFileName(userId!, docId, isDocument: false)
-            : 'ebook_$docId.${item.fileFormat.toLowerCase()}';
-      } else {
-        final response = await ApiService().dio.get(
-          ApiConstants.documentViewUrl(docId),
-        );
-        url = response.data['data']['url'] as String;
-        fileName = item.fileFormat.toLowerCase() == 'epub'
-            ? epubDownloadFileName(userId!, docId, isDocument: true)
-            : 'doc_$docId.${item.fileFormat.toLowerCase()}';
-      }
-
-      final downloadedPath = await _downloadService.downloadFile(
-        url: url,
-        fileName: fileName,
-        onProgress: (progress) {
-          if (mounted) {
-            setState(() {
-              _downloadingDocs[docId] = progress;
-            });
-          }
-        },
+      final saved = await _readerFiles.downloads(
+        known: [..._libraryItems, ..._purchasedEbookItems].map(_readerItem).toList(),
       );
-      if (item.fileFormat.toLowerCase() == 'epub' &&
-          !await isEpubArchive(File(downloadedPath))) {
-        await _downloadService.deleteDownload(fileName);
-        throw const FormatException('The downloaded e-book could not be read');
-      }
-
-      if (mounted) {
-        setState(() {
-          _downloadingDocs.remove(docId);
-          _downloadedDocIds.add(docId);
-        });
-        showAppDialog(context, message: 'Document downloaded successfully', type: AppDialogType.info);
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _downloadingDocs.remove(docId);
-        });
-        showAppDialog(context, message: 'Download failed: ${e.toString().replaceAll('Exception: ', '')}', type: AppDialogType.info);
-      }
+      if (!mounted || request != _downloadCheck) return;
+      setState(() => _downloads = {for (final entry in saved) entry.item.key: entry});
+    } catch (error) {
+      debugPrint('Could not read saved notes: $error');
     }
   }
 
-  bool _isEbookItem(LibraryItemModel item) {
-    return item.libraryId.startsWith('ebook_');
-  }
-
-  Future<void> _openEbook(LibraryItemModel item) async {
+  Future<void> _downloadDocument(ReaderItem item) async {
+    if (_downloadingDocs.containsKey(item.key)) return;
+    setState(() => _downloadingDocs[item.key] = 0);
     try {
-      final data = await _ebookAccessService.getEbookViewUrl(item.documentId);
+      await _readerFiles.save(item, onProgress: (progress) {
+        if (mounted) setState(() => _downloadingDocs[item.key] = progress);
+      });
       if (mounted) {
-        final url = data['url'] as String?;
-        final title = data['title'] as String? ?? item.title;
-        final fileFormat = (data['file_format'] as String? ?? 'pdf').toLowerCase();
-        if (url != null) {
-          if (fileFormat == 'epub') {
-            context.pushNamed(
-              'epub-viewer',
-              queryParameters: {
-                'documentId': item.documentId,
-                'epubUrl': url,
-                'title': title,
-              },
-            );
-          } else {
-            context.pushNamed(
-              'pdf-viewer',
-              queryParameters: {
-                'documentId': item.documentId,
-                'pdfUrl': url,
-                'title': title,
-                'source': 'ebook',
-              },
-            );
-          }
-        }
+        showAppDialog(context, message: 'Saved for offline reading', type: AppDialogType.info);
       }
-    } catch (e) {
-      if (isNoConnectionError(e) && item.fileFormat.toLowerCase() == 'epub') {
-        final userId = await StorageService().getUserId();
-        final path = userId == null ? null : await _downloadService.getDownloadedPath(
-            epubDownloadFileName(userId, item.documentId, isDocument: false));
-        if (path != null && await isEpubArchive(File(path))) {
-          if (mounted) {
-            context.pushNamed('epub-viewer', queryParameters: {
-              'documentId': item.documentId,
-              'title': item.title,
-            });
-          }
-          return;
-        }
-      }
-      // Offline: a PDF already on this device still opens (the reader falls
-      // back to it when the server can't be reached).
-      if (isNoConnectionError(e) &&
-          await PdfCacheService.isAvailableOffline(item.documentId)) {
-        if (mounted) {
-          context.pushNamed('pdf-viewer', queryParameters: {
-            'documentId': item.documentId,
-            'title': item.title,
-            'source': 'ebook',
-          });
-        }
-        return;
-      }
+    } catch (error) {
       if (mounted) {
-        showAppDialog(context, message: 'Failed to open eBook: ${e.toString().replaceAll("Exception: ", "")}');
+        showAppDialog(context, message: friendlyErrorMessage(error, fallback: 'Could not save this file.'), type: AppDialogType.info);
       }
+    } finally {
+      if (mounted) setState(() => _downloadingDocs.remove(item.key));
     }
+  }
+
+  void _openItem(ReaderItem item) {
+    context.pushNamed(
+      item.format == 'epub' ? 'epub-viewer' : 'pdf-viewer',
+      queryParameters: {
+        'documentId': item.id,
+        'title': item.title,
+        'source': item.isEbook ? 'ebook' : 'document',
+      },
+    );
   }
 
   List<LibraryItemModel> get _filteredItems {
@@ -597,11 +487,13 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
                     ? AppErrorState(
                         title: 'Failed to load notes',
                         message: friendlyErrorMessage(_error),
-                        onRetry: _loadLibrary,
+                        onRetry: _refresh,
+                        secondaryLabel: 'Open Downloads',
+                        onSecondary: () => context.pushNamed('downloads'),
                       )
                     : _filteredItems.isEmpty
                         ? RefreshIndicator(
-                            onRefresh: () => _loadLibrary(refresh: true),
+                            onRefresh: _refresh,
                             child: AppEmptyState(
                               icon: Icons.menu_book_outlined,
                               title: _showBookmarkedOnly
@@ -612,7 +504,7 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
                             ),
                           )
                         : RefreshIndicator(
-                            onRefresh: () => _loadLibrary(refresh: true),
+                            onRefresh: _refresh,
                             child: isTablet
                               ? GridView.builder(
                                   physics: const AlwaysScrollableScrollPhysics(parent: ClampingScrollPhysics()),
@@ -1001,7 +893,7 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
 
     // Pull-to-refresh only on the list state, exactly as in portrait.
     return showList
-        ? RefreshIndicator(onRefresh: () => _loadLibrary(refresh: true), child: scrollView)
+        ? RefreshIndicator(onRefresh: _refresh, child: scrollView)
         : scrollView;
   }
 
@@ -1018,6 +910,11 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
     required double hPadding,
   }) {
     final scale = ResponsiveHelper.tabletScale(context);
+    final readerItem = _readerItem(item);
+    final downloaded = _downloads[readerItem.key];
+    final updateAvailable = downloaded != null &&
+        readerItem.revision != null && !downloaded.matches(readerItem);
+    final progress = _downloadingDocs[readerItem.key];
     final inGrid = isTablet && hPadding == 0;
     final cardPad = isTablet ? 18.0 * scale : 16.0;
     final titleSize = isTablet ? 20.0 * scale : 16.0;
@@ -1032,20 +929,7 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
     return Padding(
       padding: EdgeInsets.symmetric(horizontal: inGrid ? 0 : (isTablet ? hPadding : 15)),
       child: GestureDetector(
-        onTap: () {
-          if (_isEbookItem(item)) {
-            _openEbook(item);
-          } else {
-            context.pushNamed(
-              item.fileFormat.toLowerCase() == 'epub' ? 'epub-viewer' : 'pdf-viewer',
-              queryParameters: {
-                'documentId': item.documentId,
-                'title': item.title,
-                if (item.fileFormat.toLowerCase() == 'epub') 'source': 'document',
-              },
-            );
-          }
-        },
+        onTap: () => _openItem(readerItem),
         child: Container(
           width: double.infinity,
           padding: EdgeInsets.all(cardPad),
@@ -1092,7 +976,7 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
                       // What it is, not its file format: no PDF / EPUB for
                       // students (Aviraj, 28 Nov 2026)
                       child: Text(
-                        _isEbookItem(item) ? 'eBook' : 'Notes',
+                        readerItem.isEbook ? 'eBook' : 'Notes',
                         style: TextStyle(
                           fontFamily: 'Poppins',
                           fontWeight: FontWeight.w500,
@@ -1102,7 +986,7 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
                       ),
                     ),
                   ),
-                  if (!_isEbookItem(item)) ...[
+                  if (!readerItem.isEbook) ...[
                     const SizedBox(width: 6),
                     GestureDetector(
                       onTap: () => _toggleBookmark(item),
@@ -1115,41 +999,27 @@ class _YourNotesScreenState extends State<YourNotesScreen> {
                       ),
                     ),
                   ],
-                  // Download button
                   const SizedBox(width: 4),
-                  GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: () {
-                      if (!_downloadingDocs.containsKey(item.documentId) &&
-                          !_downloadedDocIds.contains(item.documentId)) {
-                        _downloadDocument(item);
-                      }
-                    },
-                    child: Container(
-                      width: isTablet ? 44.0 : 38.0,
-                      height: isTablet ? 44.0 : 38.0,
-                      alignment: Alignment.center,
-                      child: _downloadingDocs.containsKey(item.documentId)
-                          ? SizedBox(
-                              width: isTablet ? 26.0 : 22.0,
-                              height: isTablet ? 26.0 : 22.0,
-                              child: CircularProgressIndicator(
-                                value: _downloadingDocs[item.documentId],
-                                strokeWidth: 2,
-                                color: iconColor,
-                              ),
-                            )
-                          : Icon(
-                              _downloadedDocIds.contains(item.documentId)
-                                  ? Icons.download_done
-                                  : Icons.download_outlined,
-                              size: bookmarkSize,
-                              color: _downloadedDocIds.contains(item.documentId)
-                                  ? AppColors.success
-                                  : secondaryTextColor,
-                            ),
+                  if (progress != null)
+                    SizedBox(
+                      width: 32,
+                      height: 32,
+                      child: Center(child: SizedBox.square(
+                        dimension: 18,
+                        child: CircularProgressIndicator(value: progress, strokeWidth: 2),
+                      )),
+                    )
+                  else
+                    IconButton(
+                      tooltip: updateAvailable ? 'Update offline copy'
+                          : downloaded != null ? 'Saved offline' : 'Save for offline reading',
+                      icon: Icon(updateAvailable ? Icons.sync
+                          : downloaded != null ? Icons.download_done : Icons.download_outlined),
+                      color: downloaded != null && !updateAvailable
+                          ? AppColors.success : secondaryTextColor,
+                      onPressed: downloaded == null || updateAvailable
+                          ? () => _downloadDocument(readerItem) : null,
                     ),
-                  ),
                 ],
               ),
 

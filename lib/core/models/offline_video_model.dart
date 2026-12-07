@@ -18,6 +18,7 @@ class OfflineVideoModel {
   /// download itself counts). Null for older downloads: [downloadedAt] is
   /// used instead.
   final DateTime? verifiedAt;
+  final String? fileRevision;
 
   OfflineVideoModel({
     required this.videoId,
@@ -32,9 +33,14 @@ class OfflineVideoModel {
     this.seriesName,
     this.userId,
     this.verifiedAt,
+    this.fileRevision,
   });
 
-  String get fileName => 'video_$videoId.mp4';
+  String get fileName => filePath.endsWith('/video_${videoId}_update.mp4')
+      ? 'video_${videoId}_update.mp4' : 'video_$videoId.mp4';
+
+  bool isOlderThan(String? currentRevision) =>
+      currentRevision != null && currentRevision != fileRevision;
 
   /// The last time access was confirmed (the download, or a later check).
   DateTime get lastConfirmedAt => verifiedAt ?? downloadedAt;
@@ -73,6 +79,7 @@ class OfflineVideoModel {
         seriesName: seriesName,
         userId: userId ?? this.userId,
         verifiedAt: verifiedAt ?? this.verifiedAt,
+        fileRevision: fileRevision,
       );
 
   Map<String, dynamic> toJson() => {
@@ -88,6 +95,7 @@ class OfflineVideoModel {
         'seriesName': seriesName,
         if (userId != null) 'userId': userId,
         if (verifiedAt != null) 'verifiedAt': verifiedAt!.toIso8601String(),
+        if (fileRevision != null) 'fileRevision': fileRevision,
       };
 
   factory OfflineVideoModel.fromJson(Map<String, dynamic> json) =>
@@ -104,6 +112,7 @@ class OfflineVideoModel {
         seriesName: json['seriesName'] as String?,
         userId: json['userId'] as String?,
         verifiedAt: DateTime.tryParse(json['verifiedAt'] as String? ?? ''),
+        fileRevision: json['fileRevision'] as String?,
       );
 }
 

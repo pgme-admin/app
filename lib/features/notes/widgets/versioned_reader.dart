@@ -1,0 +1,260 @@
+import 'dart:async';
+
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+import 'package:pgme/core/services/bookmark_service.dart';
+import 'package:pgme/core/services/ebook_access_service.dart' show isNoConnectionError;
+import 'package:pgme/core/services/epub_annotation_store.dart';
+import 'package:pgme/core/services/highlight_service.dart';
+import 'package:pgme/core/services/reader_files_service.dart';
+import 'package:pgme/core/utils/reader_load_error.dart';
+import 'package:pgme/core/widgets/app_back_button.dart';
+import 'package:pgme/core/widgets/state_views.dart';
+import 'package:pgme/features/notes/screens/epub_viewer_screen.dart';
+import 'package:pgme/features/notes/screens/pdf_viewer_screen_pdfrx.dart';
+
+/// Resolves the live format before choosing a reader, including when a
+/// catalog entry was opened before an admin replaced a PDF with an EPUB.
+class VersionedReader extends StatefulWidget {
+  const VersionedReader({super.key, required this.item, this.onClose});
+
+  final ReaderItem item;
+  final VoidCallback? onClose;
+
+  @override
+  State<VersionedReader> createState() => _VersionedReaderState();
+}
+
+class _VersionedReaderState extends State<VersionedReader> {
+  final _files = ReaderFilesService.shared;
+  late Future<OpenReaderFile> _opening = _files.open(widget.item);
+  bool _updating = false;
+  bool _updated = false;
+
+  void _reload() {
+    setState(() {
+      _updated = false;
+      _opening = _files.open(widget.item);
+    });
+  }
+
+  Future<void> _update() async {
+    setState(() => _updating = true);
+    try {
+      await _files.save(widget.item);
+      if (!mounted) return;
+      setState(() => _updated = true);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Offline copy updated')),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(_fileError(error))),
+      );
+    } finally {
+      if (mounted) setState(() => _updating = false);
+    }
+  }
+
+  Widget _status(Widget child) {
+    if (widget.onClose case final close?) {
+      return Material(
+        child: Column(children: [
+          Align(
+            alignment: Alignment.centerLeft,
+            child: IconButton(
+                onPressed: close,
+                icon: const Icon(Icons.close),
+                tooltip: 'Close reader'),
+          ),
+          Expanded(child: child),
+        ]),
+      );
+    }
+    return Scaffold(
+      body: SafeArea(
+          child: Column(children: [
+        const Align(alignment: Alignment.centerLeft, child: AppBackButton()),
+        Expanded(child: child),
+      ])),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<OpenReaderFile>(
+      future: _opening,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return _status(const Center(child: CircularProgressIndicator()));
+        }
+        final file = snapshot.data;
+        if (file == null) {
+          return _status(AppErrorState(
+            title: 'Could not open this file',
+            message: _fileError(snapshot.error),
+            onRetry: _reload,
+          ));
+        }
+        final item = file.item;
+        final embedded = widget.onClose != null;
+        final source = item.isEbook ? 'ebook' : 'document';
+        final Widget reader = switch (item.format) {
+          'epub' => EpubViewerScreen(
+              key: ValueKey(file.cacheKey),
+              documentId: item.id,
+              source: source,
+              title: item.title,
+              embedded: embedded,
+              onClose: widget.onClose,
+              versionedFile: file,
+              onReloadFile: _reload,
+            ),
+          'pdf' => PdfViewerScreen(
+              key: ValueKey(file.cacheKey),
+              documentId: item.id,
+              source: source,
+              title: item.title,
+              embedded: embedded,
+              onClose: widget.onClose,
+              versionedFile: file,
+              onReloadFile: _reload,
+            ),
+          _ => _status(const Center(
+              child: Text('This file format cannot be opened in PGME.'))),
+        };
+        if (embedded || (!file.updateAvailable && file.edition == null))
+          return reader;
+        return Column(children: [
+          Material(
+            color: Theme.of(context).colorScheme.surface,
+            child: SafeArea(
+              bottom: false,
+              child: OverflowBar(
+                alignment: MainAxisAlignment.center,
+                children: [
+                  if (file.updateAvailable && !_updated)
+                    TextButton.icon(
+                      onPressed: _updating ? null : _update,
+                      icon: const Icon(Icons.download_outlined),
+                      label: Text(_updating
+                          ? 'Updating offline copy…'
+                          : 'Update offline copy'),
+                    ),
+                  if (file.edition != null)
+                    TextButton(
+                      onPressed: () => _showEarlierNotes(context, file),
+                      child: const Text('Earlier edition notes'),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          Expanded(child: reader),
+        ]);
+      },
+    );
+  }
+}
+
+String _fileError(Object? error) {
+  if (error is StateError) return error.message.toString();
+  if (error is TimeoutException || (error != null && isNoConnectionError(error))) {
+    return 'You are offline. Connect to the internet and tap Retry.';
+  }
+  if (error is DioException) {
+    if (error.response?.statusCode == 403) return epubLoadErrorMessage(error);
+    final data = error.response?.data;
+    if (data is Map && data['message'] is String)
+      return data['message'] as String;
+  }
+  return friendlyErrorMessage(error);
+}
+
+Future<void> _showEarlierNotes(BuildContext context, OpenReaderFile file) {
+  final notes = _earlierNotes(file);
+  return showDialog<void>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: const Text('Earlier edition notes'),
+      content: SizedBox(
+        width: 420,
+        child: FutureBuilder<_EarlierNotes>(
+          future: notes,
+          builder: (context, snapshot) {
+            if (snapshot.hasError)
+              return const Text(
+                  'Connect to load your earlier notes and bookmarks.');
+            if (!snapshot.hasData)
+              return const Center(
+                  heightFactor: 2, child: CircularProgressIndicator());
+            final earlier = snapshot.data!;
+            if (earlier.remote.isEmpty && earlier.local.isEmpty && !earlier.offline)
+              return const Text(
+                  'There are no saved notes or bookmarks from earlier editions.');
+            return SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (earlier.offline)
+                    const Text('Connect to load earlier notes saved to your account.'),
+                  if (earlier.remote.isNotEmpty)
+                    const Text('These locations refer to an earlier edition.'),
+                  for (final row in earlier.remote)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(_noteText(row)),
+                      subtitle: Text(row['chapter_title'] as String? ??
+                          'Page ${row['page_number']}'),
+                    ),
+                  for (final note in earlier.local)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(note),
+                      subtitle: const Text('Saved on this device'),
+                    ),
+                ],
+              ),
+            );
+          },
+        ),
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(context), child: const Text('Close'))
+      ],
+    ),
+  );
+}
+
+typedef _EarlierNotes = ({List<Map<String, dynamic>> remote, List<String> local, bool offline});
+
+Future<_EarlierNotes> _earlierNotes(OpenReaderFile file) async {
+  final local = await EpubAnnotationStore.earlierLocalNotes(
+    userId: file.userId, documentId: file.item.id, edition: file.edition!,
+  );
+  try {
+    final rows = await Future.wait([
+      BookmarkService().getBookmarks(file.item.id, includeEditions: true),
+      HighlightService().getHighlights(file.item.id, includeEditions: true),
+    ]);
+    return (
+      remote: rows.expand((items) => items).where((row) => row['reader_edition'] != file.edition).toList(),
+      local: local,
+      offline: false,
+    );
+  } catch (_) {
+    return (remote: <Map<String, dynamic>>[], local: local, offline: true);
+  }
+}
+
+String _noteText(Map<String, dynamic> row) {
+  final note = row['note'] as String?;
+  final text = row['highlighted_text'] as String?;
+  if (note != null && note.isNotEmpty && !note.startsWith('epubcfi(')) {
+    return text == null || text.isEmpty ? note : '$note\n$text';
+  }
+  return text == null || text.isEmpty ? 'Bookmark' : text;
+}

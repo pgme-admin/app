@@ -16,6 +16,7 @@ EbookAccessModel _$EbookAccessModelFromJson(Map<String, dynamic> json) =>
       thumbnailUrl: json['thumbnail_url'] as String?,
       ebookFileFormat: json['ebook_file_format'] as String?,
       ebookFileSizeMb: (json['ebook_file_size_mb'] as num?)?.toDouble(),
+      fileRevision: json['file_revision'] as String?,
       pages: (json['pages'] as num?)?.toInt(),
       purchasedAt: json['purchased_at'] as String?,
     );
@@ -30,6 +31,7 @@ Map<String, dynamic> _$EbookAccessModelToJson(EbookAccessModel instance) =>
       'thumbnail_url': instance.thumbnailUrl,
       'ebook_file_format': instance.ebookFileFormat,
       'ebook_file_size_mb': instance.ebookFileSizeMb,
+      'file_revision': instance.fileRevision,
       'pages': instance.pages,
       'purchased_at': instance.purchasedAt,
     };

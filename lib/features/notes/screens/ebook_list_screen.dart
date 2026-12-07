@@ -10,10 +10,6 @@ import 'package:pgme/core/models/book_model.dart';
 import 'package:pgme/core/models/gateway_models.dart';
 import 'package:pgme/core/services/book_service.dart';
 import 'package:pgme/core/services/ebook_access_service.dart';
-import 'package:pgme/core/services/download_service.dart';
-import 'package:pgme/core/services/storage_service.dart';
-import 'package:pgme/core/utils/epub_file.dart';
-import 'package:pgme/core/services/pdf_cache_service.dart';
 import 'package:pgme/core/widgets/gateway_widget.dart';
 import 'package:pgme/core/widgets/address_bottom_sheet.dart';
 import 'package:pgme/core/models/address_model.dart';
@@ -349,66 +345,14 @@ class _EbookListScreenState extends State<EbookListScreen>
     if (_readingBookId != null) return;
     setState(() => _readingBookId = book.bookId);
     try {
-      final data = await _ebookOrderService.getEbookViewUrl(book.bookId);
-      if (mounted) {
-        final url = data['url'] as String?;
-        final title = data['title'] as String? ?? book.title;
-        final fileFormat = (data['file_format'] as String? ?? 'pdf').toLowerCase();
-        if (url != null) {
-          if (fileFormat == 'epub') {
-            context.pushNamed(
-              'epub-viewer',
-              queryParameters: {
-                'documentId': book.bookId,
-                'epubUrl': url,
-                'title': title,
-              },
-            );
-          } else {
-            context.pushNamed(
-              'pdf-viewer',
-              queryParameters: {
-                'documentId': book.bookId,
-                'pdfUrl': url,
-                'title': title,
-                'source': 'ebook',
-              },
-            );
-          }
-        }
-      }
-    } catch (e) {
-      if (isNoConnectionError(e) &&
-          book.ebookFileFormat?.toLowerCase() == 'epub') {
-        final userId = await StorageService().getUserId();
-        final path = userId == null ? null : await DownloadService().getDownloadedPath(
-            epubDownloadFileName(userId, book.bookId, isDocument: false));
-        if (path != null && await isEpubArchive(File(path))) {
-          if (mounted) {
-            context.pushNamed('epub-viewer', queryParameters: {
-              'documentId': book.bookId,
-              'title': book.title,
-            });
-          }
-          return;
-        }
-      }
-      // Offline: a PDF already on this device still opens (the reader falls
-      // back to it when the server can't be reached).
-      if (isNoConnectionError(e) &&
-          await PdfCacheService.isAvailableOffline(book.bookId)) {
-        if (mounted) {
-          context.pushNamed('pdf-viewer', queryParameters: {
-            'documentId': book.bookId,
-            'title': book.title,
-            'source': 'ebook',
-          });
-        }
-        return;
-      }
-      if (mounted) {
-        _showError('Failed to open eBook: ${e.toString().replaceAll("Exception: ", "")}');
-      }
+      await context.pushNamed(
+        'epub-viewer',
+        queryParameters: {
+          'documentId': book.bookId,
+          'title': book.title,
+          'source': 'ebook',
+        },
+      );
     } finally {
       if (mounted) setState(() => _readingBookId = null);
     }

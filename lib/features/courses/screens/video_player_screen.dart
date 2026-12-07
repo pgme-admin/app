@@ -281,60 +281,46 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
     });
 
     try {
-      // Check for locally downloaded video first (fast disk check)
-      final isCurrentlyDownloading = Provider.of<DownloadProvider>(context, listen: false)
-          .isDownloading(widget.videoId);
-      if (!isCurrentlyDownloading) {
-        final downloadedPath = await DownloadService().getDownloadedPath('video_${widget.videoId}.mp4');
-        if (downloadedPath != null) {
-          final offlineVideo = await OfflineStorageService().getOfflineVideo(widget.videoId);
-          if (offlineVideo != null) {
-            // A download is a copy of paid content: it plays only for the
-            // account that made it, and only while the server still says
-            // yes (checked every time when online; with no internet it
-            // plays for OfflinePlaybackPolicy.grace after the last check).
-            final offline = OfflinePlaybackPolicy.withoutServer(offlineVideo,
-                currentUserId: await StorageService().getUserId(),
-                now: DateTime.now());
-            if (_isDisposed || !mounted) return;
-            final downloads =
-                Provider.of<DownloadProvider>(context, listen: false);
-            if (offline == OfflinePlay.otherAccount) {
-              debugPrint('VideoPlayer: download belongs to another account, streaming instead');
-            } else {
-              VideoAccessResult? check;
-              if (offline == OfflinePlay.needsOnlineCheck) {
-                check = await downloads.confirmAccess(widget.videoId);
-                if (_isDisposed || !mounted) return;
-                if (!OfflinePlaybackPolicy.mayPlay(offline, check.result)) {
-                  setState(() {
-                    _error = _offlineRefusal(check!);
-                    _isLoading = false;
-                  });
-                  return;
-                }
-              }
-              debugPrint('VideoPlayer: using local file at $downloadedPath');
-              _videoUrl = downloadedPath;
-              _isLocalFile = true;
-              _videoTitle = offlineVideo.title;
-              _videoDurationSeconds = offlineVideo.durationSeconds;
-              // For local files: load progress from fast local sources only, skip network API
-              await _loadLocalProgress();
-              _initializePlayer();
-              // Within the offline allowance the file plays at once; the
-              // server is still asked, and a "no" stops it.
-              if (check == null) unawaited(_confirmLocalAccess(downloads));
-              return;
-            }
-          } else {
-            debugPrint('VideoPlayer: local file found but no metadata, streaming instead');
+      final offlineVideo = await OfflineStorageService().getOfflineVideo(widget.videoId);
+      if (offlineVideo != null) {
+        final downloadedPath = await DownloadService().getDownloadedPath(offlineVideo.fileName);
+        final offline = OfflinePlaybackPolicy.withoutServer(
+          offlineVideo,
+          currentUserId: await StorageService().getUserId(),
+          now: DateTime.now(),
+        );
+        if (!mounted || _isDisposed) return;
+        if (downloadedPath != null && offline != OfflinePlay.otherAccount) {
+          final downloads = context.read<DownloadProvider>();
+          final check = await downloads.confirmAccess(widget.videoId);
+          if (!mounted || _isDisposed) return;
+          if (!OfflinePlaybackPolicy.mayPlay(offline, check.result)) {
+            setState(() {
+              _error = _offlineRefusal(check);
+              _isLoading = false;
+            });
+            return;
           }
+          if (!offlineVideo.isOlderThan(check.fileRevision)) {
+            _videoUrl = downloadedPath;
+            _isLocalFile = true;
+            _videoTitle = offlineVideo.title;
+            _videoDurationSeconds = offlineVideo.durationSeconds;
+            await _loadLocalProgress();
+            _initializePlayer();
+            return;
+          }
+          ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: const Text('Playing the updated lecture'),
+            action: SnackBarAction(
+              label: 'Update download',
+              onPressed: () => downloads.updateDownload(offlineVideo),
+            ),
+          ));
         }
-      } else {
-        debugPrint('VideoPlayer: download in progress, streaming instead');
       }
 
+      _isLocalFile = false;
       // For streaming: load full progress (including API) before player init
       await _loadExistingProgress();
 
@@ -388,30 +374,6 @@ class _VideoPlayerScreenState extends State<VideoPlayerScreen> with WidgetsBindi
         'days to confirm your access is still active.';
   }
 
-  /// Asks the server about a download that is already playing; on a "no"
-  /// (access expired, revoked, video removed) the player stops.
-  Future<void> _confirmLocalAccess(DownloadProvider downloads) async {
-    final check = await downloads.confirmAccess(widget.videoId);
-    if (check.result != OfflineAccessCheck.denied ||
-        _isDisposed ||
-        !mounted ||
-        !_isLocalFile) {
-      return;
-    }
-    debugPrint('VideoPlayer: access ended for downloaded video, stopping');
-    final controller = _playerController;
-    if (_isFullscreen) controller?.exitFullScreen();
-    _removeFullscreenOverlay();
-    _playerController = null;
-    controller?.removeEventsListener(_onPlayerEvent);
-    controller?.pause();
-    controller?.dispose(forceDispose: true);
-    setState(() {
-      _isPlayerInitialized = false;
-      _error = _offlineRefusal(check);
-      _isLoading = false;
-    });
-  }
 
   Future<void> _loadExistingProgress() async {
     int bestPosition = 0;

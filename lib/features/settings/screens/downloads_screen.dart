@@ -5,9 +5,11 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/models/offline_video_model.dart';
+import 'package:pgme/core/services/reader_files_service.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:pgme/features/courses/providers/download_provider.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
+import 'package:pgme/core/widgets/state_views.dart';
 import 'package:pgme/core/widgets/tappable.dart';
 
 class DownloadsScreen extends StatefulWidget {
@@ -18,19 +20,120 @@ class DownloadsScreen extends StatefulWidget {
 }
 
 class _DownloadsScreenState extends State<DownloadsScreen> {
+  final _readerFiles = ReaderFilesService.shared;
+  List<SavedReaderFile>? _readerDownloads;
+  final Map<String, double> _readerProgress = {};
+  int _readerLoad = 0;
+
   @override
   void initState() {
     super.initState();
+    _readerFiles.addListener(_loadReaderDownloads);
+    _loadReaderDownloads();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      Provider.of<DownloadProvider>(context, listen: false).loadDownloads();
+      if (mounted) context.read<DownloadProvider>().loadDownloads();
     });
+  }
+
+  @override
+  void dispose() {
+    _readerFiles.removeListener(_loadReaderDownloads);
+    super.dispose();
+  }
+
+  Future<void> _loadReaderDownloads() async {
+    final request = ++_readerLoad;
+    try {
+      final downloads = await _readerFiles.downloads();
+      if (mounted && request == _readerLoad) setState(() => _readerDownloads = downloads);
+    } catch (error) {
+      debugPrint('Could not read downloaded books and notes: $error');
+      if (mounted && request == _readerLoad) setState(() => _readerDownloads ??= []);
+    }
+  }
+
+  Future<void> _updateReader(ReaderItem item) async {
+    setState(() => _readerProgress[item.key] = 0);
+    try {
+      final saved = await _readerFiles.save(item, onProgress: (progress) {
+        if (mounted) setState(() => _readerProgress[item.key] = progress);
+      });
+      if (mounted) _downloadMessage(saved ? 'Offline copy updated' : 'This copy is up to date.');
+    } catch (error) {
+      if (mounted) _downloadMessage(friendlyErrorMessage(error, fallback: 'Could not update this download.'));
+    } finally {
+      if (mounted) setState(() => _readerProgress.remove(item.key));
+    }
+  }
+
+  void _downloadMessage(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _removeReader(ReaderItem item) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete download?'),
+        content: Text('Remove the offline copy of "${item.title}"?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('Delete')),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    try {
+      await _readerFiles.remove(item);
+    } catch (error) {
+      if (mounted) _downloadMessage(friendlyErrorMessage(error, fallback: 'Could not delete this download.'));
+    }
+  }
+
+  Widget _buildReaderDownloads(double padding) {
+    return Padding(
+      padding: EdgeInsets.symmetric(horizontal: padding, vertical: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Ebooks and study notes', style: Theme.of(context).textTheme.titleMedium),
+          for (final download in _readerDownloads!)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(download.item.isEbook ? Icons.menu_book_outlined : Icons.description_outlined),
+              title: Text(download.item.title),
+              subtitle: switch (_readerProgress[download.item.key]) {
+                final double progress => LinearProgressIndicator(value: progress),
+                null => null,
+              },
+              onTap: () => context.pushNamed(
+                download.item.format == 'epub' ? 'epub-viewer' : 'pdf-viewer',
+                queryParameters: {
+                  'documentId': download.item.id,
+                  'title': download.item.title,
+                  'source': download.item.isEbook ? 'ebook' : 'document',
+                },
+              ),
+              trailing: PopupMenuButton<bool>(
+                tooltip: 'Manage download',
+                enabled: !_readerProgress.containsKey(download.item.key),
+                onSelected: (update) => update ? _updateReader(download.item) : _removeReader(download.item),
+                itemBuilder: (_) => const [
+                  PopupMenuItem(value: true, child: Text('Check for update')),
+                  PopupMenuItem(value: false, child: Text('Delete offline copy')),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
   }
 
   Future<void> _confirmDeleteAll(DownloadProvider provider) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('Delete All Downloads'),
+        title: const Text('Delete downloaded videos?'),
         content: Text(
             'Remove all ${provider.downloadedCount} downloaded videos? This will free up ${provider.formattedTotalStorage} of space.'),
         actions: [
@@ -50,7 +153,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     if (confirmed == true) {
       await provider.deleteAllDownloads();
       if (mounted) {
-        showAppDialog(context, message: 'All downloads deleted', type: AppDialogType.info);
+        showAppDialog(context, message: 'Downloaded videos deleted', type: AppDialogType.info);
       }
     }
   }
@@ -119,7 +222,8 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
           final trulyFailedIds = failedDownloads.keys.where((id) => dp.hasFailed(id)).toList();
           final hasContent = downloads.isNotEmpty ||
               activeDownloads.isNotEmpty ||
-              failedDownloads.isNotEmpty;
+              failedDownloads.isNotEmpty ||
+              (_readerDownloads?.isNotEmpty ?? false);
 
           return Column(
             children: [
@@ -159,7 +263,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                     if (downloads.isNotEmpty)
                       Tappable(
                         onTap: () => _confirmDeleteAll(dp),
-                        semanticLabel: 'Delete all downloads',
+                        semanticLabel: 'Delete downloaded videos',
                         excludeChildSemantics: true,
                         child: Icon(Icons.delete_outline,
                             size: headerIconSize, color: secondaryTextColor),
@@ -171,15 +275,16 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
               // Content
               Expanded(
                 // Until the saved list is read, a spinner (not "No Downloads").
-                child: !dp.isLoaded && !hasContent
+                child: (!dp.isLoaded || _readerDownloads == null) && !hasContent
                     ? Center(
                         child: CircularProgressIndicator(color: iconColor))
                     : !hasContent
                     ? _buildEmptyState(
                         isDark, isTablet, textColor, secondaryTextColor)
                     : RefreshIndicator(
-                        onRefresh: () =>
-                            Provider.of<DownloadProvider>(context, listen: false).refresh(),
+                        onRefresh: () async {
+                          await Future.wait([dp.refresh(), _loadReaderDownloads()]);
+                        },
                         child: SingleChildScrollView(
                         physics: const AlwaysScrollableScrollPhysics(),
                         child: Center(
@@ -191,6 +296,8 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
+                                if (_readerDownloads?.isNotEmpty ?? false)
+                                  _buildReaderDownloads(hPadding),
                                 // Active downloads section
                                 if (activeDownloads.isNotEmpty)
                                   _buildActiveDownloadsSection(
@@ -701,7 +808,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
             ),
             SizedBox(height: isTablet ? 12 : 8),
             Text(
-              'Download videos from your lectures\nto watch them offline',
+              'Save ebooks, study notes and lectures to use offline',
               style: TextStyle(
                 fontFamily: 'Poppins',
                 fontSize: isTablet ? 16 : 14,
@@ -964,9 +1071,28 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
               ),
             ),
 
-            // Delete button
             Tappable(
-              onTap: () => _confirmDelete(downloadProvider, video),
+              onTap: () async {
+                await downloadProvider.updateDownload(video);
+                if (mounted && !downloadProvider.hasFailed(video.videoId) &&
+                    !downloadProvider.isPaused(video.videoId)) {
+                  final saved = downloadProvider.getOfflineVideo(video.videoId);
+                  if (saved != null) {
+                    _downloadMessage(saved.fileName == video.fileName
+                        ? 'This copy is up to date.' : 'Offline lecture updated');
+                  }
+                }
+              },
+              semanticLabel: 'Check for lecture update',
+              excludeChildSemantics: true,
+              child: const Padding(
+                padding: EdgeInsets.all(6),
+                child: Icon(Icons.sync, size: 22),
+              ),
+            ),
+            Tappable(
+              onTap: () => downloadProvider.isDownloading(video.videoId)
+                  ? null : _confirmDelete(downloadProvider, video),
               semanticLabel: 'Delete download',
               excludeChildSemantics: true,
               child: Padding(

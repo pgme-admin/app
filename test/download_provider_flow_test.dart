@@ -23,6 +23,7 @@ import 'download_test_server.dart';
 class FakeApi implements HttpClientAdapter {
   final log = <String>[];
   bool accessAllowed = true;
+  String? revision;
 
   @override
   Future<ResponseBody> fetch(RequestOptions options,
@@ -46,12 +47,16 @@ class FakeApi implements HttpClientAdapter {
           'download_url': 'https://files.example/$id.mp4?X-Amz-Signature=x',
           'thumbnail_url': null,
           'duration_seconds': 600,
+          if (revision != null) 'file_revision': revision,
         }
       };
     } else {
       body = {
         'success': true,
-        'data': {'video': {'video_url': 'https://cdn.example/x.m3u8'}}
+        'data': {'video': {
+          'video_url': 'https://cdn.example/x.m3u8',
+          if (revision != null) 'file_revision': revision,
+        }}
       };
     }
     return ResponseBody.fromString(jsonEncode(body), status, headers: {
@@ -104,6 +109,28 @@ void main() {
 
   File videoFile(String id) => File('${dir.path}/pgme_downloads/video_$id.mp4');
 
+  test('a lecture update uses the new revision and preserves the offline file on failure', () async {
+    api.revision = 'first';
+    await dp.loadDownloads();
+    await dp.startDownload(videoId: 'v1', title: 'Lecture 1');
+    final old = dp.getOfflineVideo('v1')!;
+    expect(old.fileRevision, 'first');
+    api.revision = 'second';
+    expect(old.isOlderThan((await dp.confirmAccess('v1')).fileRevision), isTrue);
+    api.accessAllowed = false;
+    await dp.updateDownload(old);
+    expect(dp.getOfflineVideo('v1')!.fileRevision, 'first');
+    expect(videoFile('v1').readAsBytesSync(), payload);
+
+    api.accessAllowed = true;
+    final replacement = sample(45000);
+    DownloadService().downloadDio.httpClientAdapter = FileServer(replacement);
+    await dp.retryDownload('v1');
+    final saved = dp.getOfflineVideo('v1')!;
+    expect(saved.fileRevision, 'second');
+    expect(File(saved.filePath).readAsBytesSync(), replacement);
+    expect(videoFile('v1').existsSync(), isFalse);
+  });
   test('a double tap downloads once; the file and its owner are saved',
       () async {
     await dp.loadDownloads();

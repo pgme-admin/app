@@ -3,6 +3,9 @@ import 'package:pgme/core/constants/api_constants.dart';
 import 'package:pgme/core/services/api_service.dart';
 
 class ProgressService {
+  ProgressService({this.readerEdition});
+
+  final String? readerEdition;
   final ApiService _apiService = ApiService();
 
   /// Get document progress (last page, total pages, completed)
@@ -11,6 +14,7 @@ class ProgressService {
     try {
       final response = await _apiService.dio.get(
         ApiConstants.documentProgress(documentId),
+        queryParameters: readerEdition == null ? null : {'reader_edition': readerEdition},
       );
 
       if (response.statusCode == 200 && response.data['success'] == true) {
@@ -39,7 +43,10 @@ class ProgressService {
     try {
       final response = await _apiService.dio.post(
         ApiConstants.documentProgress(documentId),
-        data: {'page_number': pageNumber},
+        data: {
+          'page_number': pageNumber,
+          if (readerEdition != null) 'reader_edition': readerEdition,
+        },
       );
 
       if (response.statusCode == 200 && response.data['success'] == true) {

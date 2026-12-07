@@ -24,6 +24,10 @@ class DownloadParams {
 
   /// The account that started it (null in params saved by older builds).
   final String? userId;
+  final bool replacement;
+  final bool alternateFile;
+
+  String get fileName => alternateFile ? 'video_${videoId}_update.mp4' : 'video_$videoId.mp4';
 
   DownloadParams({
     required this.videoId,
@@ -34,6 +38,8 @@ class DownloadParams {
     this.moduleName,
     this.seriesName,
     this.userId,
+    this.replacement = false,
+    this.alternateFile = false,
   });
 
   Map<String, dynamic> toJson() => {
@@ -45,6 +51,8 @@ class DownloadParams {
     'moduleName': moduleName,
     'seriesName': seriesName,
     if (userId != null) 'userId': userId,
+    if (replacement) 'replacement': true,
+    if (alternateFile) 'alternateFile': true,
   };
 
   factory DownloadParams.fromJson(Map<String, dynamic> json) => DownloadParams(
@@ -56,6 +64,8 @@ class DownloadParams {
     moduleName: json['moduleName'] as String?,
     seriesName: json['seriesName'] as String?,
     userId: json['userId'] as String?,
+    replacement: json['replacement'] == true,
+    alternateFile: json['alternateFile'] == true,
   );
 }
 
@@ -349,11 +359,13 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
         // Another account's unfinished download is not offered to this one.
         if (params.userId != null && params.userId != userId) {
           dropped = true;
-          await _downloadService.discardPartial('video_${params.videoId}.mp4');
+          await _downloadService.discardPartial(params.fileName);
           continue;
         }
         // Only resume if not already downloaded or actively downloading
-        if (!isDownloaded(params.videoId) && !isDownloading(params.videoId)) {
+        final saved = getOfflineVideo(params.videoId);
+        if ((saved == null || (params.replacement && saved.fileName != params.fileName)) &&
+            !isDownloading(params.videoId)) {
           _downloadParams[params.videoId] = params;
           _tracker.failedWith(params.videoId, 'Interrupted. Tap to retry.');
         }
@@ -461,8 +473,7 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
 
       // Unfinished parts nobody will resume (dismissed, or from old builds).
       await _downloadService.removeStalePartials({
-        for (final id in _downloadParams.keys) 'video_$id.mp4',
-        for (final id in _tracker.active.keys) 'video_$id.mp4',
+        for (final params in _downloadParams.values) params.fileName,
       });
 
       _totalStorageUsedMb = _downloadedVideos.fold<double>(
@@ -529,7 +540,10 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
         final renewed = saved.copyWith(verifiedAt: DateTime.now());
         await _offlineStorage.updateOfflineVideo(renewed);
         final i = _downloadedVideos.indexWhere((v) => v.videoId == videoId);
-        if (i >= 0) _downloadedVideos[i] = renewed;
+        if (i >= 0 && _downloadedVideos[i].fileName == saved.fileName &&
+            _downloadedVideos[i].fileRevision == saved.fileRevision) {
+          _downloadedVideos[i] = renewed;
+        }
       }
     }
     return check;
@@ -546,10 +560,12 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
     int durationSeconds = 0,
     String? moduleName,
     String? seriesName,
+    bool replaceExisting = false,
   }) async {
     // Claimed before any await: a double tap starts one download. The
     // cancel token exists from here on, so Cancel works at any moment.
-    if (!_tracker.tryReserve(videoId, downloaded: isDownloaded(videoId))) {
+    final previous = getOfflineVideo(videoId);
+    if (!_tracker.tryReserve(videoId, downloaded: previous != null && !replaceExisting)) {
       return;
     }
     final cancelToken = CancelToken();
@@ -589,6 +605,8 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
       moduleName: moduleName,
       seriesName: seriesName,
       userId: ownerId,
+      replacement: previous != null && replaceExisting,
+      alternateFile: previous?.fileName == 'video_$videoId.mp4',
     );
     _downloadParams[videoId] = params;
 
@@ -619,6 +637,7 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
           ownerId: ownerId,
           fallbackDuration: durationSeconds,
           fallbackThumbnail: thumbnailUrl,
+          previous: previous,
         );
         break;
       } catch (e) {
@@ -653,13 +672,21 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
     required String? ownerId,
     required int fallbackDuration,
     required String? fallbackThumbnail,
+    required OfflineVideoModel? previous,
   }) async {
     // 1. A fresh signed URL each attempt (it is only valid for an hour).
     final data = await _downloadService.getVideoDownloadUrl(videoId);
     final url = data['download_url'] as String;
+    final revision = data['file_revision'] as String?;
     if (cancelToken.isCancelled) {
       throw DioException.requestCancelled(
           requestOptions: RequestOptions(path: url), reason: 'User cancelled');
+    }
+    if (params.replacement && revision != null && revision == previous?.fileRevision) {
+      await _downloadService.discardPartial(params.fileName);
+      _finishDownload(videoId);
+      await _notificationService.cancel(videoId);
+      return;
     }
 
     final apiThumbnail = data['thumbnail_url'] as String?;
@@ -670,9 +697,10 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
     int lastNotifiedPct = -1;
     final filePath = await _downloadService.downloadFile(
       url: url,
-      fileName: 'video_$videoId.mp4',
+      fileName: params.fileName,
       cancelToken: cancelToken,
       resume: true,
+      fileRevision: revision,
       checkSpace: (bytesToCome) async {
         final freeMb = await StorageHelper.getFreeDiskSpaceMB();
         if (freeMb < 0) return null; // unknown: let the write fail if it must
@@ -718,20 +746,32 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
       seriesName: params.seriesName,
       userId: ownerId,
       verifiedAt: now,
+      fileRevision: revision,
     );
 
-    await _offlineStorage.saveOfflineVideo(offlineVideo);
+    try {
+      if (cancelToken.isCancelled || await _currentUserId() != ownerId) {
+        throw DioException.requestCancelled(
+            requestOptions: RequestOptions(path: url), reason: 'Download cancelled');
+      }
+      await _offlineStorage.saveOfflineVideo(offlineVideo);
+    } catch (_) {
+      await _downloadService.deleteDownload(offlineVideo.fileName);
+      rethrow;
+    }
     _downloadedVideos.removeWhere((v) => v.videoId == videoId);
     _downloadedVideos.insert(0, offlineVideo);
     _totalStorageUsedMb =
         _downloadedVideos.fold<double>(0.0, (sum, v) => sum + v.fileSizeMb);
 
-    _tracker.completed(videoId);
-    _cancelTokens.remove(videoId);
-    _downloadParams.remove(videoId);
-    _persistPendingParams();
-    notifyListeners();
-
+    if (previous != null && previous.fileName != offlineVideo.fileName) {
+      try {
+        await _downloadService.deleteDownload(previous.fileName);
+      } on FileSystemException catch (error) {
+        debugPrint('Could not clean up the previous video download: $error');
+      }
+    }
+    _finishDownload(videoId);
     // Show completion notification
     await _notificationService.showComplete(videoId: videoId, title: title);
 
@@ -739,9 +779,29 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
         'DownloadProvider: Download complete for $videoId (${actualFileSizeMb.toStringAsFixed(1)} MB)');
   }
 
+  void _finishDownload(String videoId) {
+    _tracker.completed(videoId);
+    _cancelTokens.remove(videoId);
+    _downloadParams.remove(videoId);
+    _persistPendingParams();
+    notifyListeners();
+  }
+
+  Future<void> updateDownload(OfflineVideoModel video) => startDownload(
+    videoId: video.videoId,
+    title: video.title,
+    thumbnailUrl: video.thumbnailUrl,
+    facultyName: video.facultyName,
+    durationSeconds: video.durationSeconds,
+    moduleName: video.moduleName,
+    seriesName: video.seriesName,
+    replaceExisting: true,
+  );
+
   Future<void> _handleFailure(String videoId, String title, Object e,
       ({DownloadErrorKind kind, String message}) error) async {
     _cancelTokens.remove(videoId);
+    final fileName = _downloadParams[videoId]?.fileName ?? 'video_$videoId.mp4';
     switch (error.kind) {
       case DownloadErrorKind.cancelled:
         debugPrint('DownloadProvider: Download cancelled for $videoId');
@@ -750,7 +810,7 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
         _persistPendingParams();
         notifyListeners();
         await _notificationService.cancel(videoId);
-        await _downloadService.discardPartial('video_$videoId.mp4');
+        await _downloadService.discardPartial(fileName);
       case DownloadErrorKind.paused:
         debugPrint('DownloadProvider: Download paused (app backgrounded) for $videoId');
         _tracker.pausedInBackground(videoId);
@@ -765,7 +825,7 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
         await _notificationService.showFailed(videoId: videoId, title: title);
         // A refusal cannot be continued later; the others keep their part.
         if (error.kind == DownloadErrorKind.refused) {
-          await _downloadService.discardPartial('video_$videoId.mp4');
+          await _downloadService.discardPartial(fileName);
         }
         onDownloadFailed?.call(DownloadFailureInfo(
           videoId: videoId,
@@ -783,12 +843,13 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
     }
     // No token (should not happen: it is made when the download is claimed)
     if (_tracker.isActive(videoId) && cancelToken == null) {
+      final fileName = _downloadParams[videoId]?.fileName ?? 'video_$videoId.mp4';
       _tracker.cancelled(videoId);
       _downloadParams.remove(videoId);
       _persistPendingParams();
       notifyListeners();
       await _notificationService.cancel(videoId);
-      await _downloadService.discardPartial('video_$videoId.mp4');
+      await _downloadService.discardPartial(fileName);
     }
   }
 
@@ -806,22 +867,27 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
       durationSeconds: params.durationSeconds,
       moduleName: params.moduleName,
       seriesName: params.seriesName,
+      replaceExisting: params.replacement,
     );
   }
 
   /// Clear a failed/paused download entry (dismiss)
   void clearFailure(String videoId) {
+    final fileName = _downloadParams[videoId]?.fileName ?? 'video_$videoId.mp4';
     _tracker.dismissed(videoId);
     _downloadParams.remove(videoId);
     _persistPendingParams();
     notifyListeners();
-    unawaited(_downloadService.discardPartial('video_$videoId.mp4'));
+    unawaited(_downloadService.discardPartial(fileName));
   }
 
   /// Delete a downloaded video (file + metadata)
   Future<void> deleteDownload(String videoId) async {
+    if (isDownloading(videoId)) return;
     debugPrint('DownloadProvider: Deleting download $videoId');
-    await _downloadService.deleteDownload('video_$videoId.mp4');
+    final fileName = getOfflineVideo(videoId)?.fileName ?? 'video_$videoId.mp4';
+    await _downloadService.deleteDownload(fileName);
+    if (_downloadParams.containsKey(videoId)) clearFailure(videoId);
     await _offlineStorage.removeOfflineVideo(videoId);
     _downloadedVideos.removeWhere((v) => v.videoId == videoId);
     _totalStorageUsedMb =
@@ -835,21 +901,8 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
   Future<void> deleteAllDownloads() async {
     debugPrint('DownloadProvider: Deleting all downloads');
     for (final video in List.of(_downloadedVideos)) {
-      await _downloadService.deleteDownload(video.fileName);
-      await _notificationService.cancel(video.videoId);
+      await deleteDownload(video.videoId);
     }
-    final ids = _downloadedVideos.map((v) => v.videoId).toSet();
-    final remaining = (await _offlineStorage.getOfflineVideos())
-        .where((v) => !ids.contains(v.videoId))
-        .toList();
-    if (remaining.isEmpty) {
-      await _offlineStorage.clearOfflineVideos();
-    } else {
-      await _offlineStorage.replaceOfflineVideos(remaining);
-    }
-    _downloadedVideos = [];
-    _totalStorageUsedMb = 0;
-    notifyListeners();
   }
 
   /// Get downloaded videos grouped by series
