@@ -27,31 +27,90 @@ class VersionedReader extends StatefulWidget {
 
 class _VersionedReaderState extends State<VersionedReader> {
   final _files = ReaderFilesService.shared;
-  late Future<OpenReaderFile> _opening = _files.open(widget.item);
+  late Future<OpenReaderFile> _opening = _load();
   bool _updating = false;
   bool _updated = false;
+
+  /// Progress of saving the latest edition while it opens (null: not saving).
+  final _saving = ValueNotifier<double?>(null);
+
+  /// The offline copy was replaced by the latest edition on opening.
+  bool _autoUpdated = false;
+
+  /// Notes, highlights and bookmarks from earlier editions (null: none to
+  /// look for, or the reader is beside a video).
+  Future<_EarlierNotes>? _earlier;
+
+  @override
+  void dispose() {
+    _saving.dispose();
+    super.dispose();
+  }
 
   void _reload() {
     setState(() {
       _updated = false;
-      _opening = _files.open(widget.item);
+      _autoUpdated = false;
+      _earlier = null;
+      _opening = _load();
     });
+  }
+
+  /// Opens the live edition. A saved copy that is outdated is replaced by
+  /// it first (one download, opened from the device); if that fails the
+  /// old copy stays and the latest edition opens online, with the update
+  /// offered in the banner.
+  Future<OpenReaderFile> _load() async {
+    final item = widget.item;
+    if (_files.isUpdating(item)) {
+      // Being updated in the background: open the result.
+      _saving.value = 0;
+      await _files.whenIdle(item);
+    }
+    var file = await _files.open(item);
+    if (file.url != null) {
+      // Online: changes kept on this device for other editions are sent
+      // (the reader sends those of the edition it opens).
+      unawaited(EpubAnnotationStore.syncAllEditions(
+        userId: file.userId,
+        documentId: file.item.id,
+        except: {file.edition},
+      ).catchError((Object e) => debugPrint('Earlier notes not sent: $e')));
+    }
+    if (file.updateAvailable) {
+      try {
+        _saving.value = 0;
+        file = await _files.saveOpened(file,
+            onProgress: (progress) => _saving.value = progress);
+        _autoUpdated = true;
+      } catch (error) {
+        debugPrint('Offline copy not updated on opening: $error');
+      }
+    }
+    _saving.value = null;
+    if (widget.onClose == null && file.edition != null) {
+      _earlier = _earlierNotes(file);
+    }
+    return file;
+  }
+
+  void _message(String text) {
+    ScaffoldMessenger.maybeOf(context)
+        ?.showSnackBar(SnackBar(content: Text(text)));
   }
 
   Future<void> _update() async {
     setState(() => _updating = true);
     try {
-      await _files.save(widget.item);
+      final saved = await _files.save(widget.item);
       if (!mounted) return;
       setState(() => _updated = true);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Offline copy updated')),
-      );
+      _message(saved ? 'Offline copy updated' : 'Your offline copy is up to date');
     } catch (error) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(_fileError(error))),
-      );
+      _message(error is ReaderFileBusy
+          ? error.message
+          : 'Offline copy not updated. ${readerSaveErrorMessage(error)}');
     } finally {
       if (mounted) setState(() => _updating = false);
     }
@@ -87,7 +146,19 @@ class _VersionedReaderState extends State<VersionedReader> {
       future: _opening,
       builder: (context, snapshot) {
         if (snapshot.connectionState != ConnectionState.done) {
-          return _status(const Center(child: CircularProgressIndicator()));
+          return _status(ValueListenableBuilder<double?>(
+            valueListenable: _saving,
+            builder: (context, progress, _) => Center(
+              child: Column(mainAxisSize: MainAxisSize.min, children: [
+                CircularProgressIndicator(
+                    value: progress == null || progress == 0 ? null : progress),
+                if (progress != null) ...[
+                  const SizedBox(height: 16),
+                  const Text('Updating to the latest edition'),
+                ],
+              ]),
+            ),
+          ));
         }
         final file = snapshot.data;
         if (file == null) {
@@ -96,6 +167,12 @@ class _VersionedReaderState extends State<VersionedReader> {
             message: _fileError(snapshot.error),
             onRetry: _reload,
           ));
+        }
+        if (_autoUpdated) {
+          _autoUpdated = false;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _message('Updated to the latest edition');
+          });
         }
         final item = file.item;
         final embedded = widget.onClose != null;
@@ -126,45 +203,60 @@ class _VersionedReaderState extends State<VersionedReader> {
         };
         if (embedded) return reader;
         final showUpdate = file.updateAvailable && !_updated;
-        final showEarlierNotes = file.edition != null;
-        final showActions = showUpdate || showEarlierNotes;
-        return Column(children: [
-          if (showActions)
-            Material(
-              color: Theme.of(context).colorScheme.surface,
-              child: SafeArea(
-                bottom: false,
-                child: OverflowBar(
-                  alignment: MainAxisAlignment.center,
-                  children: [
-                    if (showUpdate)
-                      TextButton.icon(
-                        onPressed: _updating ? null : _update,
-                        icon: const Icon(Icons.download_outlined),
-                        label: Text(_updating
-                            ? 'Updating offline copy…'
-                            : 'Update offline copy'),
-                      ),
-                    if (showEarlierNotes)
-                      TextButton(
-                        onPressed: () => _showEarlierNotes(context, file),
-                        child: const Text('Earlier edition notes'),
-                      ),
-                  ],
-                ),
-              ),
-            ),
-          Expanded(
-            key: const ValueKey('versioned-reader-content'),
-            child: MediaQuery.removePadding(
-              context: context,
-              removeTop: showActions,
-              child: reader,
-            ),
+        final earlier = _earlier;
+        // Always the same shape (the reader keeps its place when the
+        // actions above it come and go).
+        return FutureBuilder<_EarlierNotes>(
+          future: earlier,
+          builder: (context, notes) => _withActions(
+            reader,
+            showUpdate: showUpdate,
+            earlier: notes.data != null && notes.data!.any ? earlier : null,
           ),
-        ]);
+        );
       },
     );
+  }
+
+  Widget _withActions(Widget reader,
+      {required bool showUpdate, Future<_EarlierNotes>? earlier}) {
+    final showEarlierNotes = earlier != null;
+    final showActions = showUpdate || showEarlierNotes;
+    return Column(children: [
+      if (showActions)
+        Material(
+          color: Theme.of(context).colorScheme.surface,
+          child: SafeArea(
+            bottom: false,
+            child: OverflowBar(
+              alignment: MainAxisAlignment.center,
+              children: [
+                if (showUpdate)
+                  TextButton.icon(
+                    onPressed: _updating ? null : _update,
+                    icon: const Icon(Icons.download_outlined),
+                    label: Text(_updating
+                        ? 'Updating offline copy…'
+                        : 'Update offline copy'),
+                  ),
+                if (showEarlierNotes)
+                  TextButton(
+                    onPressed: () => _showEarlierNotes(context, earlier),
+                    child: const Text('Earlier edition notes'),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      Expanded(
+        key: const ValueKey('versioned-reader-content'),
+        child: MediaQuery.removePadding(
+          context: context,
+          removeTop: showActions,
+          child: reader,
+        ),
+      ),
+    ]);
   }
 }
 
@@ -182,8 +274,8 @@ String _fileError(Object? error) {
   return friendlyErrorMessage(error);
 }
 
-Future<void> _showEarlierNotes(BuildContext context, OpenReaderFile file) {
-  final notes = _earlierNotes(file);
+Future<void> _showEarlierNotes(
+    BuildContext context, Future<_EarlierNotes> notes) {
   return showDialog<void>(
     context: context,
     builder: (context) => AlertDialog(
@@ -240,6 +332,11 @@ Future<void> _showEarlierNotes(BuildContext context, OpenReaderFile file) {
 }
 
 typedef _EarlierNotes = ({List<Map<String, dynamic>> remote, List<String> local, bool offline});
+
+extension on _EarlierNotes {
+  /// The student has something from an earlier edition to look at.
+  bool get any => remote.isNotEmpty || local.isNotEmpty;
+}
 
 Future<_EarlierNotes> _earlierNotes(OpenReaderFile file) async {
   final local = await EpubAnnotationStore.earlierLocalNotes(

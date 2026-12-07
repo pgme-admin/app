@@ -40,7 +40,13 @@ typedef VideoAccessResult = ({
   OfflineAccessCheck result,
   String? message,
   String? fileRevision,
+  DateTime? fileUpdatedAt,
 });
+
+/// A time the server sent (`file_updated_at`), or null when absent or not a
+/// time.
+DateTime? serverFileTime(Object? value) =>
+    value is String ? DateTime.tryParse(value) : null;
 
 class DownloadService {
   static final DownloadService _instance = DownloadService._internal();
@@ -112,21 +118,35 @@ class DownloadService {
           result: OfflineAccessCheck.allowed,
           message: null,
           fileRevision: playback is Map ? playback['file_revision'] as String? : null,
+          fileUpdatedAt:
+              playback is Map ? serverFileTime(playback['file_updated_at']) : null,
         );
       }
-      return (result: OfflineAccessCheck.unknown, message: null, fileRevision: null);
+      return _unknownAccess;
     } on DioException catch (e) {
       final code = e.response?.statusCode;
       if (code == 401 || code == 403 || code == 404) {
         final data = e.response?.data;
         final message = data is Map ? data['message'] as String? : null;
-        return (result: OfflineAccessCheck.denied, message: message, fileRevision: null);
+        return (
+          result: OfflineAccessCheck.denied,
+          message: message,
+          fileRevision: null,
+          fileUpdatedAt: null,
+        );
       }
-      return (result: OfflineAccessCheck.unknown, message: null, fileRevision: null);
+      return _unknownAccess;
     } catch (_) {
-      return (result: OfflineAccessCheck.unknown, message: null, fileRevision: null);
+      return _unknownAccess;
     }
   }
+
+  static const VideoAccessResult _unknownAccess = (
+    result: OfflineAccessCheck.unknown,
+    message: null,
+    fileRevision: null,
+    fileUpdatedAt: null,
+  );
 
   /// Download a file with progress tracking and optional cancellation.
   ///

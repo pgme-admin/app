@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -25,6 +26,9 @@ class FakeApi implements HttpClientAdapter {
   bool accessAllowed = true;
   String? revision;
 
+  /// `file_updated_at`: when the live lecture replaced an earlier one.
+  DateTime? updatedAt;
+
   @override
   Future<ResponseBody> fetch(RequestOptions options,
       Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
@@ -48,6 +52,7 @@ class FakeApi implements HttpClientAdapter {
           'thumbnail_url': null,
           'duration_seconds': 600,
           if (revision != null) 'file_revision': revision,
+          'file_updated_at': updatedAt?.toUtc().toIso8601String(),
         }
       };
     } else {
@@ -56,6 +61,7 @@ class FakeApi implements HttpClientAdapter {
         'data': {'video': {
           'video_url': 'https://cdn.example/x.m3u8',
           if (revision != null) 'file_revision': revision,
+          'file_updated_at': updatedAt?.toUtc().toIso8601String(),
         }}
       };
     }
@@ -257,4 +263,172 @@ void main() {
     expect(videoFile('v1').existsSync(), isFalse);
     expect(await OfflineStorageService().getLastWatchedVideo(), isNotNull);
   });
+
+  /// A lecture saved by app 2.0.8: no revision, downloaded [age] ago.
+  Future<OfflineVideoModel> savedBy208(String id, Duration age) async {
+    final file = videoFile(id)..parent.createSync(recursive: true);
+    file.writeAsBytesSync(payload);
+    final legacy = OfflineVideoModel(
+        videoId: id,
+        title: 'Old lecture',
+        downloadedAt: DateTime.now().subtract(age),
+        filePath: file.path,
+        userId: 'u1');
+    await OfflineStorageService().saveOfflineVideo(legacy);
+    await dp.refresh();
+    return legacy;
+  }
+
+  test(
+      'a lecture saved by 2.0.8 is current unless replaced after it was '
+      'downloaded; a current one takes the live revision', () async {
+    await dp.loadDownloads();
+    final legacy = await savedBy208('v2', const Duration(days: 5));
+    api.revision = 'live';
+    api.updatedAt = DateTime.now().subtract(const Duration(days: 9));
+    expect(legacy.isOlderThan('live', fileUpdatedAt: api.updatedAt), isFalse);
+    expect(legacy.isOlderThan('live'), isFalse);
+    await dp.confirmAccess('v2');
+    final adopted = dp.getOfflineVideo('v2')!;
+    expect(adopted.fileRevision, 'live');
+    expect(adopted.updateAvailable, isFalse);
+    expect((await OfflineStorageService().getOfflineVideo('v2'))!.fileRevision,
+        'live');
+
+    // From now on a replacement is a new revision.
+    api.revision = 'newer';
+    await dp.confirmAccess('v2');
+    expect(dp.getOfflineVideo('v2')!.updateAvailable, isTrue);
+  });
+
+  test(
+      'a 2.0.8 lecture replaced later shows "Update available" (checked from '
+      'Downloads, never downloaded by itself) and updates with one tap',
+      () async {
+    await dp.loadDownloads();
+    final legacy = await savedBy208('v2', const Duration(days: 5));
+    api.revision = 'live';
+    api.updatedAt = DateTime.now().subtract(const Duration(days: 1));
+    await dp.checkForUpdates();
+    final flagged = dp.getOfflineVideo('v2')!;
+    expect(flagged.updateAvailable, isTrue);
+    expect(flagged.fileRevision, isNull);
+    expect(files.requests, isEmpty);
+    // Checked recently: not asked again.
+    api.log.clear();
+    await dp.checkForUpdates();
+    expect(api.log, isEmpty);
+
+    final replacement = sample(41000);
+    DownloadService().downloadDio.httpClientAdapter = FileServer(replacement);
+    expect(await dp.updateDownload(legacy), DownloadOutcome.saved);
+    final saved = dp.getOfflineVideo('v2')!;
+    expect(saved.fileRevision, 'live');
+    expect(saved.updateAvailable, isFalse);
+    expect(File(saved.filePath).readAsBytesSync(), replacement);
+    expect(videoFile('v2').existsSync(), isFalse);
+  });
+
+  test('updating a 2.0.8 lecture that is still live downloads nothing',
+      () async {
+    await dp.loadDownloads();
+    final legacy = await savedBy208('v2', const Duration(days: 5));
+    api.revision = 'live';
+    expect(await dp.updateDownload(legacy), DownloadOutcome.upToDate);
+    expect(files.requests, isEmpty);
+    expect(dp.getOfflineVideo('v2')!.fileRevision, 'live');
+    expect(videoFile('v2').readAsBytesSync(), payload);
+  });
+
+  test(
+      'deleting during an update waits, or cancels the update first; the '
+      'answer says which', () async {
+    api.revision = 'first';
+    await dp.loadDownloads();
+    await dp.startDownload(videoId: 'v1', title: 'Lecture 1');
+    final old = dp.getOfflineVideo('v1')!;
+    api.revision = 'second';
+    final held = _HeldFiles(FileServer(sample(45000)));
+    DownloadService().downloadDio.httpClientAdapter = held;
+    final update = dp.updateDownload(old);
+    await held.started.future;
+    expect(await dp.updateDownload(old), DownloadOutcome.busy);
+    expect(await dp.deleteDownload('v1'), isFalse);
+    expect(videoFile('v1').existsSync(), isTrue);
+
+    final deleting = dp.deleteDownload('v1', cancelRunning: true);
+    held.release.complete();
+    expect(await deleting, isTrue);
+    expect(await update, DownloadOutcome.cancelled);
+    expect(dp.getOfflineVideo('v1'), isNull);
+    expect(videoFile('v1').existsSync(), isFalse);
+    expect(await DownloadService().partialBytes('video_v1_update.mp4'), 0);
+  });
+
+  test('a saved lecture already playing: a no stops it, a newer one is offered',
+      () {
+    final saved = OfflineVideoModel(
+        videoId: 'v1',
+        title: 'Lecture',
+        downloadedAt: DateTime(2026, 11, 1),
+        filePath: '/x/video_v1.mp4',
+        fileRevision: 'first');
+    expect(
+        OfflinePlaybackPolicy.afterCheck(saved,
+            result: OfflineAccessCheck.denied),
+        SavedLectureCheck.stop);
+    expect(
+        OfflinePlaybackPolicy.afterCheck(saved,
+            result: OfflineAccessCheck.unknown),
+        SavedLectureCheck.keepPlaying);
+    expect(
+        OfflinePlaybackPolicy.afterCheck(saved,
+            result: OfflineAccessCheck.allowed, fileRevision: 'first'),
+        SavedLectureCheck.keepPlaying);
+    expect(
+        OfflinePlaybackPolicy.afterCheck(saved,
+            result: OfflineAccessCheck.allowed, fileRevision: 'second'),
+        SavedLectureCheck.offerUpdate);
+    final legacy = OfflineVideoModel(
+        videoId: 'v2',
+        title: 'Old',
+        downloadedAt: DateTime(2026, 11, 1),
+        filePath: '/x/video_v2.mp4');
+    expect(
+        OfflinePlaybackPolicy.afterCheck(legacy,
+            result: OfflineAccessCheck.allowed, fileRevision: 'live'),
+        SavedLectureCheck.keepPlaying);
+    expect(
+        OfflinePlaybackPolicy.afterCheck(legacy,
+            result: OfflineAccessCheck.allowed,
+            fileRevision: 'live',
+            fileUpdatedAt: DateTime(2026, 11, 3)),
+        SavedLectureCheck.offerUpdate);
+    // Within the offline allowance a saved lecture plays before any answer.
+    expect(
+        OfflinePlaybackPolicy.withoutServer(
+            saved.copyWith(userId: 'u1', verifiedAt: DateTime.now()),
+            currentUserId: 'u1',
+            now: DateTime.now()),
+        OfflinePlay.allowed);
+  });
+}
+
+/// Holds the file download until [release] completes.
+class _HeldFiles implements HttpClientAdapter {
+  _HeldFiles(this.inner);
+  final HttpClientAdapter inner;
+  final started = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<ResponseBody> fetch(RequestOptions options,
+      Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    if (!started.isCompleted) started.complete();
+    await release.future;
+    return inner.fetch(options, requestStream, cancelFuture);
+  }
+
+  @override
+  void close({bool force = false}) {}
 }

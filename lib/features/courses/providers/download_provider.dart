@@ -77,6 +77,28 @@ class DownloadFailureInfo {
   DownloadFailureInfo({required this.videoId, required this.title, required this.errorMessage});
 }
 
+/// How a download (or an update of a saved lecture) ended.
+enum DownloadOutcome {
+  /// Saved: a new download, or a newer lecture replaced the saved one.
+  saved,
+
+  /// Nothing to download: already saved and, for an update, the saved copy
+  /// is the live lecture.
+  upToDate,
+
+  /// It is already downloading.
+  busy,
+
+  /// The student cancelled it.
+  cancelled,
+
+  /// Interrupted with the app in the background; it resumes on return.
+  paused,
+
+  /// It failed (see [DownloadProvider.failedDownloads]).
+  failed,
+}
+
 /// What went wrong with a download, and what to do about it.
 enum DownloadErrorKind {
   /// The student cancelled it.
@@ -278,6 +300,8 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
   final DownloadTracker _tracker = DownloadTracker();
   final Map<String, DownloadParams> _downloadParams = {}; // for retry
   final Map<String, CancelToken> _cancelTokens = {}; // for cancellation
+  final Map<String, Future<DownloadOutcome>> _running = {};
+  bool _checkingUpdates = false;
   double _totalStorageUsedMb = 0;
   bool _isLoaded = false;
   bool _isInitializing = false;
@@ -532,27 +556,91 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
   /// Asks the server whether this account may still watch a downloaded
   /// video; a "yes" renews its offline allowance
   /// ([OfflinePlaybackPolicy.grace]).
+  ///
+  /// It also records whether a newer lecture replaced the saved one
+  /// ([OfflineVideoModel.updateAvailable]); a copy saved without a revision
+  /// that is the live lecture takes the live revision.
   Future<VideoAccessResult> confirmAccess(String videoId) async {
     final check = await _downloadService.checkVideoAccess(videoId);
     if (check.result == OfflineAccessCheck.allowed) {
       final saved = await _offlineStorage.getOfflineVideo(videoId);
       if (saved != null) {
-        final renewed = saved.copyWith(verifiedAt: DateTime.now());
-        await _offlineStorage.updateOfflineVideo(renewed);
-        final i = _downloadedVideos.indexWhere((v) => v.videoId == videoId);
-        if (i >= 0 && _downloadedVideos[i].fileName == saved.fileName &&
-            _downloadedVideos[i].fileRevision == saved.fileRevision) {
-          _downloadedVideos[i] = renewed;
-        }
+        final next = await _recordCheck(saved,
+            revision: check.fileRevision,
+            fileUpdatedAt: check.fileUpdatedAt,
+            verifiedAt: DateTime.now());
+        if (next.updateAvailable != saved.updateAvailable) notifyListeners();
       }
     }
     return check;
   }
 
+  /// Saves what the server said about [saved] (the live [revision], put live
+  /// at [fileUpdatedAt]). Never throws: a failed write only loses the note.
+  Future<OfflineVideoModel> _recordCheck(
+    OfflineVideoModel saved, {
+    required String? revision,
+    required DateTime? fileUpdatedAt,
+    DateTime? verifiedAt,
+  }) async {
+    final older = saved.isOlderThan(revision, fileUpdatedAt: fileUpdatedAt);
+    final adopt = saved.fileRevision == null && !older && revision != null;
+    final next = saved.copyWith(
+      verifiedAt: verifiedAt,
+      fileRevision: adopt ? revision : null,
+      updateAvailable: older,
+    );
+    try {
+      await _offlineStorage.updateOfflineVideo(next, adoptRevision: adopt);
+    } catch (e) {
+      debugPrint('DownloadProvider: could not record the check - $e');
+      return saved;
+    }
+    final i = _downloadedVideos.indexWhere((v) => v.videoId == saved.videoId);
+    if (i >= 0 &&
+        _downloadedVideos[i].fileName == saved.fileName &&
+        _downloadedVideos[i].fileRevision == saved.fileRevision) {
+      _downloadedVideos[i] = next;
+    }
+    return next;
+  }
+
+  /// Asks the server about saved lectures not checked for [olderThan]
+  /// (oldest first, at most [limit] per call), so Downloads can show
+  /// "Update available". Stops when the server cannot be reached. Lectures
+  /// are never downloaded again by themselves (large files): the student
+  /// taps Update.
+  Future<void> checkForUpdates({
+    Duration olderThan = const Duration(hours: 12),
+    int limit = 8,
+  }) async {
+    if (_checkingUpdates || !_isLoaded) return;
+    _checkingUpdates = true;
+    try {
+      final userId = _scopeUserId;
+      if (userId == null) return;
+      final now = DateTime.now();
+      final due = _downloadedVideos
+          .where((v) =>
+              !isDownloading(v.videoId) &&
+              now.difference(v.lastConfirmedAt) >= olderThan)
+          .toList()
+        ..sort((a, b) => a.lastConfirmedAt.compareTo(b.lastConfirmedAt));
+      for (final video in due.take(limit)) {
+        if (await _currentUserId() != userId) return;
+        final check = await confirmAccess(video.videoId);
+        if (check.result == OfflineAccessCheck.unknown) return;
+      }
+    } finally {
+      _checkingUpdates = false;
+    }
+  }
+
   /// Start downloading a video.
   /// Does NOT throw on failure — instead sets error state in [failedDownloads]
   /// and invokes [onDownloadFailed] callback so the UI can show a retry dialog.
-  Future<void> startDownload({
+  /// Answers how it ended.
+  Future<DownloadOutcome> startDownload({
     required String videoId,
     required String title,
     String? thumbnailUrl,
@@ -561,16 +649,49 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
     String? moduleName,
     String? seriesName,
     bool replaceExisting = false,
-  }) async {
+  }) {
     // Claimed before any await: a double tap starts one download. The
     // cancel token exists from here on, so Cancel works at any moment.
     final previous = getOfflineVideo(videoId);
     if (!_tracker.tryReserve(videoId, downloaded: previous != null && !replaceExisting)) {
-      return;
+      return Future.value(isDownloading(videoId)
+          ? DownloadOutcome.busy
+          : DownloadOutcome.upToDate);
     }
     final cancelToken = CancelToken();
     _cancelTokens[videoId] = cancelToken;
     notifyListeners();
+    final run = _start(
+      videoId: videoId,
+      title: title,
+      thumbnailUrl: thumbnailUrl,
+      facultyName: facultyName,
+      durationSeconds: durationSeconds,
+      moduleName: moduleName,
+      seriesName: seriesName,
+      replaceExisting: replaceExisting,
+      previous: previous,
+      cancelToken: cancelToken,
+    );
+    _running[videoId] = run;
+    unawaited(run.whenComplete(() {
+      if (identical(_running[videoId], run)) _running.remove(videoId);
+    }).then<void>((_) {}, onError: (Object _) {}));
+    return run;
+  }
+
+  Future<DownloadOutcome> _start({
+    required String videoId,
+    required String title,
+    required String? thumbnailUrl,
+    required String facultyName,
+    required int durationSeconds,
+    required String? moduleName,
+    required String? seriesName,
+    required bool replaceExisting,
+    required OfflineVideoModel? previous,
+    required CancelToken cancelToken,
+  }) async {
     bool cancelledEarly() {
       if (!cancelToken.isCancelled) return false;
       _tracker.cancelled(videoId);
@@ -581,7 +702,7 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
 
     // --- Storage guard ---
     final hasSpace = await StorageHelper.hasEnoughSpace();
-    if (cancelledEarly()) return;
+    if (cancelledEarly()) return DownloadOutcome.cancelled;
     if (!hasSpace) {
       final freeMb = await StorageHelper.getFreeDiskSpaceMB();
       final freeStr = StorageHelper.formatMb(freeMb);
@@ -590,12 +711,12 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
       _cancelTokens.remove(videoId);
       notifyListeners();
       onStorageFull?.call(freeStr);
-      return;
+      return DownloadOutcome.failed;
     }
 
     // Store params for potential retry
     final ownerId = await _currentUserId();
-    if (cancelledEarly()) return;
+    if (cancelledEarly()) return DownloadOutcome.cancelled;
     final params = DownloadParams(
       videoId: videoId,
       title: title,
@@ -627,9 +748,10 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
     );
 
     var attempt = 0;
+    var outcome = DownloadOutcome.failed;
     while (true) {
       try {
-        await _downloadOnce(
+        final saved = await _downloadOnce(
           videoId: videoId,
           title: title,
           params: params,
@@ -639,6 +761,7 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
           fallbackThumbnail: thumbnailUrl,
           previous: previous,
         );
+        outcome = saved ? DownloadOutcome.saved : DownloadOutcome.upToDate;
         break;
       } catch (e) {
         const cancelled = (kind: DownloadErrorKind.cancelled, message: 'Cancelled');
@@ -654,6 +777,11 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
           error = cancelled;
         }
         await _handleFailure(videoId, title, e, error);
+        outcome = switch (error.kind) {
+          DownloadErrorKind.cancelled => DownloadOutcome.cancelled,
+          DownloadErrorKind.paused => DownloadOutcome.paused,
+          _ => DownloadOutcome.failed,
+        };
         break;
       }
     }
@@ -662,9 +790,12 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
     if (_tracker.active.isEmpty) {
       _backgroundTaskService.endBackgroundTask();
     }
+    return outcome;
   }
 
-  Future<void> _downloadOnce({
+  /// True when saved; false when an update found the saved copy is the
+  /// live lecture (nothing downloaded).
+  Future<bool> _downloadOnce({
     required String videoId,
     required String title,
     required DownloadParams params,
@@ -678,15 +809,26 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
     final data = await _downloadService.getVideoDownloadUrl(videoId);
     final url = data['download_url'] as String;
     final revision = data['file_revision'] as String?;
+    final updatedAt = serverFileTime(data['file_updated_at']);
     if (cancelToken.isCancelled) {
       throw DioException.requestCancelled(
           requestOptions: RequestOptions(path: url), reason: 'User cancelled');
     }
-    if (params.replacement && revision != null && revision == previous?.fileRevision) {
+    // An update of a copy that is already the live lecture (also one saved
+    // before revisions existed, unless it was replaced since): nothing to
+    // download; the copy is recorded as current.
+    if (params.replacement &&
+        previous != null &&
+        revision != null &&
+        !previous.isOlderThan(revision, fileUpdatedAt: updatedAt)) {
+      final stored = await _offlineStorage.getOfflineVideo(videoId);
+      if (stored != null && stored.fileName == previous.fileName) {
+        await _recordCheck(stored, revision: revision, fileUpdatedAt: updatedAt);
+      }
       await _downloadService.discardPartial(params.fileName);
       _finishDownload(videoId);
       await _notificationService.cancel(videoId);
-      return;
+      return false;
     }
 
     final apiThumbnail = data['thumbnail_url'] as String?;
@@ -777,6 +919,7 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
 
     debugPrint(
         'DownloadProvider: Download complete for $videoId (${actualFileSizeMb.toStringAsFixed(1)} MB)');
+    return true;
   }
 
   void _finishDownload(String videoId) {
@@ -787,16 +930,22 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
     notifyListeners();
   }
 
-  Future<void> updateDownload(OfflineVideoModel video) => startDownload(
-    videoId: video.videoId,
-    title: video.title,
-    thumbnailUrl: video.thumbnailUrl,
-    facultyName: video.facultyName,
-    durationSeconds: video.durationSeconds,
-    moduleName: video.moduleName,
-    seriesName: video.seriesName,
-    replaceExisting: true,
-  );
+  /// Replaces a saved lecture with the live one (the saved copy stays until
+  /// the new one is complete). The player can ask before Downloads was
+  /// opened, so the saved list is loaded first.
+  Future<DownloadOutcome> updateDownload(OfflineVideoModel video) async {
+    await loadDownloads();
+    return startDownload(
+      videoId: video.videoId,
+      title: video.title,
+      thumbnailUrl: video.thumbnailUrl,
+      facultyName: video.facultyName,
+      durationSeconds: video.durationSeconds,
+      moduleName: video.moduleName,
+      seriesName: video.seriesName,
+      replaceExisting: true,
+    );
+  }
 
   Future<void> _handleFailure(String videoId, String title, Object e,
       ({DownloadErrorKind kind, String message}) error) async {
@@ -881,9 +1030,17 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
     unawaited(_downloadService.discardPartial(fileName));
   }
 
-  /// Delete a downloaded video (file + metadata)
-  Future<void> deleteDownload(String videoId) async {
-    if (isDownloading(videoId)) return;
+  /// Delete a downloaded video (file + metadata). While it is downloading
+  /// (an update) nothing is deleted and this answers false, unless
+  /// [cancelRunning]: then the download is cancelled first.
+  Future<bool> deleteDownload(String videoId, {bool cancelRunning = false}) async {
+    if (isDownloading(videoId)) {
+      if (!cancelRunning) return false;
+      final running = _running[videoId];
+      await cancelDownload(videoId);
+      if (running != null) await running;
+      if (isDownloading(videoId)) return false;
+    }
     debugPrint('DownloadProvider: Deleting download $videoId');
     final fileName = getOfflineVideo(videoId)?.fileName ?? 'video_$videoId.mp4';
     await _downloadService.deleteDownload(fileName);
@@ -894,6 +1051,7 @@ class DownloadProvider with ChangeNotifier, WidgetsBindingObserver {
         _downloadedVideos.fold<double>(0.0, (sum, v) => sum + v.fileSizeMb);
     await _notificationService.cancel(videoId);
     notifyListeners();
+    return true;
   }
 
   /// Delete all downloaded videos (finished ones; downloads in progress go

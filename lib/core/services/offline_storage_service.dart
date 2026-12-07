@@ -93,12 +93,22 @@ class OfflineStorageService {
     await _persist(List.of(videos));
   });
 
-  /// Updates one saved entry in place (no-op when it is not saved).
-  Future<void> updateOfflineVideo(OfflineVideoModel video) => _write(() async {
+  /// Updates one saved entry in place (no-op when it is not saved, or is
+  /// another file by now). With [adoptRevision], a copy saved without a
+  /// revision (the same download) takes [video]'s revision.
+  Future<void> updateOfflineVideo(OfflineVideoModel video,
+          {bool adoptRevision = false}) =>
+      _write(() async {
     final videos = await getOfflineVideos();
     final i = videos.indexWhere((v) => v.videoId == video.videoId);
-    if (i < 0 || videos[i].fileName != video.fileName ||
-        videos[i].fileRevision != video.fileRevision || videos[i].userId != video.userId) return;
+    if (i < 0) return;
+    final saved = videos[i];
+    final sameRevision = saved.fileRevision == video.fileRevision ||
+        (adoptRevision &&
+            saved.fileRevision == null &&
+            saved.downloadedAt == video.downloadedAt);
+    if (saved.fileName != video.fileName || !sameRevision ||
+        saved.userId != video.userId) return;
     videos[i] = video;
     await _persist(videos);
   });

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
@@ -10,6 +11,7 @@ import 'package:pgme/core/models/book_model.dart';
 import 'package:pgme/core/models/gateway_models.dart';
 import 'package:pgme/core/services/book_service.dart';
 import 'package:pgme/core/services/ebook_access_service.dart';
+import 'package:pgme/core/services/reader_files_service.dart';
 import 'package:pgme/core/widgets/gateway_widget.dart';
 import 'package:pgme/core/widgets/address_bottom_sheet.dart';
 import 'package:pgme/core/models/address_model.dart';
@@ -179,6 +181,20 @@ class _EbookListScreenState extends State<EbookListScreen>
           _purchasedBookIds = purchased.map((e) => e.bookId).toSet();
         });
       }
+      // Saved copies of these books that are outdated are updated in the
+      // background, one at a time.
+      unawaited(ReaderFilesService.shared.updateOutdated([
+        for (final book in purchased)
+          ReaderItem(
+            id: book.bookId,
+            title: book.title,
+            format: (book.ebookFileFormat ?? 'pdf').toLowerCase(),
+            isEbook: true,
+            revision: book.fileRevision,
+            updatedAt: DateTime.tryParse(book.fileUpdatedAt ?? ''),
+            sizeMb: (book.ebookFileSizeMb ?? 0) > 0 ? book.ebookFileSizeMb : null,
+          ),
+      ]));
     } catch (e) {
       debugPrint('Error loading purchased ebooks: $e');
     }
