@@ -124,34 +124,44 @@ class _VersionedReaderState extends State<VersionedReader> {
           _ => _status(const Center(
               child: Text('This file format cannot be opened in PGME.'))),
         };
-        if (embedded || (!file.updateAvailable && file.edition == null))
-          return reader;
+        if (embedded) return reader;
+        final showUpdate = file.updateAvailable && !_updated;
+        final showEarlierNotes = file.edition != null;
+        final showActions = showUpdate || showEarlierNotes;
         return Column(children: [
-          Material(
-            color: Theme.of(context).colorScheme.surface,
-            child: SafeArea(
-              bottom: false,
-              child: OverflowBar(
-                alignment: MainAxisAlignment.center,
-                children: [
-                  if (file.updateAvailable && !_updated)
-                    TextButton.icon(
-                      onPressed: _updating ? null : _update,
-                      icon: const Icon(Icons.download_outlined),
-                      label: Text(_updating
-                          ? 'Updating offline copy…'
-                          : 'Update offline copy'),
-                    ),
-                  if (file.edition != null)
-                    TextButton(
-                      onPressed: () => _showEarlierNotes(context, file),
-                      child: const Text('Earlier edition notes'),
-                    ),
-                ],
+          if (showActions)
+            Material(
+              color: Theme.of(context).colorScheme.surface,
+              child: SafeArea(
+                bottom: false,
+                child: OverflowBar(
+                  alignment: MainAxisAlignment.center,
+                  children: [
+                    if (showUpdate)
+                      TextButton.icon(
+                        onPressed: _updating ? null : _update,
+                        icon: const Icon(Icons.download_outlined),
+                        label: Text(_updating
+                            ? 'Updating offline copy…'
+                            : 'Update offline copy'),
+                      ),
+                    if (showEarlierNotes)
+                      TextButton(
+                        onPressed: () => _showEarlierNotes(context, file),
+                        child: const Text('Earlier edition notes'),
+                      ),
+                  ],
+                ),
               ),
             ),
+          Expanded(
+            key: const ValueKey('versioned-reader-content'),
+            child: MediaQuery.removePadding(
+              context: context,
+              removeTop: showActions,
+              child: reader,
+            ),
           ),
-          Expanded(child: reader),
         ]);
       },
     );
