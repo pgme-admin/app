@@ -9,12 +9,9 @@ import 'package:pgme/core/utils/epub_annotation.dart';
 import 'package:pgme/core/utils/reader_load_error.dart';
 import 'package:pgme/features/courses/widgets/document_picker_sheet.dart';
 import 'package:pgme/features/courses/widgets/inline_pdf_viewer_pdfrx.dart';
+import 'package:pgme/features/notes/widgets/versioned_reader.dart';
 import 'package:pgme/features/courses/widgets/split_document_reader.dart'
     as android_split;
-import 'package:pgme/features/notes/screens/epub_viewer_screen.dart'
-    as android_epub;
-import 'package:pgme/features/notes/screens/pdf_viewer_screen_pdfrx.dart'
-    as android_pdf;
 import 'package:pgme/features_ios/courses/widgets/split_document_reader.dart'
     as ios_split;
 import 'package:pgme/features_ios/notes/screens/epub_viewer_screen.dart'
@@ -150,29 +147,28 @@ void main() {
     final pdfBook = SelectableDocument.fromEbook(ebook('b2', format: 'pdf'));
     void close() {}
 
-    test('main app: EPUB in the EPUB reader, PDF in the PDF reader', () {
+    test('main app resolves the current edition for both documents and ebooks', () {
       final a = android_split.buildSplitDocumentReader(epubNote, onClose: close)
-          as android_epub.EpubViewerScreen;
-      expect(a.embedded, isTrue);
+          as VersionedReader;
       expect(a.onClose, same(close));
-      expect(a.documentId, 'd1');
-      expect(a.source, 'document');
-      expect(a.title, 'Epub note');
+      expect(a.item.id, 'd1');
+      expect(a.item.isEbook, isFalse);
+      expect(a.item.title, 'Epub note');
 
       final b = android_split.buildSplitDocumentReader(epubBook, onClose: close)
-          as android_epub.EpubViewerScreen;
-      expect(b.source, 'ebook');
-      expect(b.documentId, 'b1');
+          as VersionedReader;
+      expect(b.item.isEbook, isTrue);
+      expect(b.item.id, 'b1');
 
       final c = android_split.buildSplitDocumentReader(pdfNote, onClose: close)
-          as android_pdf.PdfViewerScreen;
-      expect(c.embedded, isTrue);
-      expect(c.documentId, 'd2');
-      expect(c.source, isNull);
+          as VersionedReader;
+      expect(c.item.id, 'd2');
+      expect(c.item.format, 'pdf');
 
       final d = android_split.buildSplitDocumentReader(pdfBook, onClose: close)
-          as android_pdf.PdfViewerScreen;
-      expect(d.source, 'ebook');
+          as VersionedReader;
+      expect(d.item.isEbook, isTrue);
+      expect(d.item.format, 'pdf');
     });
 
     test('keyed by format and document', () {

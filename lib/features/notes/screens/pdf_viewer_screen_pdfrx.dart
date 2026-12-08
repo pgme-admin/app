@@ -17,6 +17,8 @@ import 'package:pgme/core/services/api_service.dart';
 import 'package:pgme/core/services/bookmark_service.dart';
 import 'package:pgme/core/services/highlight_service.dart';
 import 'package:pgme/core/services/download_service.dart';
+import 'package:pgme/core/services/reader_files_service.dart';
+import 'package:pgme/core/services/storage_service.dart';
 import 'package:pgme/core/services/ebook_access_service.dart';
 import 'package:pgme/core/services/progress_service.dart';
 import 'package:pgme/core/theme/app_theme.dart';
@@ -69,6 +71,8 @@ class PdfViewerScreen extends StatefulWidget {
   final String? documentId;
   final String? pdfUrl;
   final String? filePath;
+  final OpenReaderFile? versionedFile;
+  final VoidCallback? onReloadFile;
   final String title;
 
   /// Tells the URL-resolution path which API endpoint to hit when only
@@ -96,6 +100,8 @@ class PdfViewerScreen extends StatefulWidget {
     this.documentId,
     this.pdfUrl,
     this.filePath,
+    this.versionedFile,
+    this.onReloadFile,
     this.title = 'PDF Viewer',
     this.source,
     this.embedded = false,
@@ -110,9 +116,12 @@ class PdfViewerScreen extends StatefulWidget {
 class _PdfViewerScreenState extends State<PdfViewerScreen> {
   final PdfViewerController _pdfController = PdfViewerController();
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
-  final HighlightService _highlightService = HighlightService();
-  final BookmarkService _bookmarkService = BookmarkService();
-  final ProgressService _progressService = ProgressService();
+  late final HighlightService _highlightService =
+      HighlightService(readerEdition: widget.versionedFile?.edition);
+  late final BookmarkService _bookmarkService =
+      BookmarkService(readerEdition: widget.versionedFile?.edition);
+  late final ProgressService _progressService =
+      ProgressService(readerEdition: widget.versionedFile?.edition);
 
   bool _isLoading = true;
   bool _isPdfReady = false;
@@ -639,7 +648,17 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
       }
 
       final documentId = widget.documentId;
-      if (documentId != null && !_skipDownloadedCopy) {
+      final versioned = widget.versionedFile;
+      if (versioned != null && await StorageService().getUserId() != versioned.userId) {
+        throw StateError('The signed-in account changed.');
+      }
+      if (!mounted) return;
+      if (versioned?.localPath != null && !_skipDownloadedCopy) {
+        setState(() => _isLoading = false);
+        _loadDocumentFully(versioned!.localPath!, downloadedCopy: true);
+        return;
+      }
+      if (versioned == null && documentId != null && !_skipDownloadedCopy) {
         final downloadedPath =
             await DownloadService().getDownloadedPath('doc_$documentId.pdf') ??
                 await DownloadService()
@@ -653,9 +672,9 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
         }
       }
 
-      String pdfUrl;
+      String? pdfUrl;
       try {
-        pdfUrl = await _resolvePdfUrl(firstAttempt: attempt == 1);
+        pdfUrl = versioned != null ? versioned.url : await _resolvePdfUrl(firstAttempt: attempt == 1);
       } catch (e) {
         // Offline: open the cached copy if there is one.
         if (documentId != null && isNoConnectionError(e)) {
@@ -673,7 +692,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
       // Persistent on-device cache (TTL + LRU). Same key whether the URL
       // was a fresh signed S3 link or the static one — documentId is
       // preferred so URL rotation doesn't invalidate the cached copy.
-      final cacheKey = documentId ?? 'url_${pdfUrl.hashCode}';
+      final cacheKey = versioned?.cacheKey ?? documentId ?? 'url_${pdfUrl.hashCode}';
       final cached = await PdfCacheService.getCachedFile(cacheKey);
       if (cached != null) {
         if (mounted) {
@@ -684,6 +703,7 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
         }
         return;
       }
+      if (pdfUrl == null) throw const NoConnectionException();
 
       // Cancelled in dispose(): leaving the reader stops the download.
       final cancel = _downloadCancel = CancelToken();
@@ -772,6 +792,10 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
   }
 
   void _retryLoad() {
+    if (widget.versionedFile?.localPath == null && widget.onReloadFile != null) {
+      widget.onReloadFile!();
+      return;
+    }
     setState(() {
       _error = null;
       _isLoading = true;
@@ -860,9 +884,11 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
       // A downloaded (offline) copy that does not open is damaged: delete it
       // and fetch the document again instead of failing on every open.
       if (downloadedCopy) {
-        try {
-          await File(filePath).delete();
-        } catch (_) {}
+        if (widget.versionedFile == null) {
+          try {
+            await File(filePath).delete();
+          } catch (_) {}
+        }
         if (mounted && !_skipDownloadedCopy) {
           _skipDownloadedCopy = true;
           setState(() {
@@ -901,11 +927,20 @@ class _PdfViewerScreenState extends State<PdfViewerScreen> {
       final savedPage = (progress['page_number'] as num?)?.toInt() ?? 1;
       if (savedPage > 1 && mounted) {
         await Future.delayed(const Duration(milliseconds: 300));
-        if (mounted) {
-          // Immediate jump: an animated jump can be cancelled by a viewport
-          // resize (keyboard / insets settling) and land on the wrong page.
-          _goToPageWhole(savedPage, duration: Duration.zero);
+        // The viewer may still be laying out: wait for it rather than let
+        // the jump do nothing, after which page 1 would be saved over the
+        // restored position (a new edition opens at the previous edition's
+        // page, kept by the server).
+        // Up to 10 s (slow phones, large files); still not ready: the page
+        // is not saved this time rather than page 1 written over it.
+        for (var i = 0; i < 100 && mounted && !_pdfController.isReady; i++) {
+          await Future.delayed(const Duration(milliseconds: 100));
         }
+        if (!mounted || !_pdfController.isReady) return;
+        // Immediate jump: an animated jump can be cancelled by a viewport
+        // resize (keyboard / insets settling) and land on the wrong page.
+        // Clamped to this edition's pages.
+        _goToPageWhole(savedPage, duration: Duration.zero);
       }
       // Only now may the current page be saved: after a failed fetch
       // (offline, timeout) saving would overwrite the real position with

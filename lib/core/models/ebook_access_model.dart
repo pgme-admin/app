@@ -23,6 +23,13 @@ class EbookAccessModel {
   @JsonKey(name: 'ebook_file_size_mb')
   final double? ebookFileSizeMb;
 
+  @JsonKey(name: 'file_revision')
+  final String? fileRevision;
+
+  /// When the current file was put live (ISO 8601), null when unknown.
+  @JsonKey(name: 'file_updated_at')
+  final String? fileUpdatedAt;
+
   final int? pages;
 
   @JsonKey(name: 'purchased_at')
@@ -37,6 +44,8 @@ class EbookAccessModel {
     this.thumbnailUrl,
     this.ebookFileFormat,
     this.ebookFileSizeMb,
+    this.fileRevision,
+    this.fileUpdatedAt,
     this.pages,
     this.purchasedAt,
   });
