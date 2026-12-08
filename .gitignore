@@ -60,4 +60,4 @@ ios/MobileRTC.xcframework/ios-arm64_x86_64-simulator/MobileRTC.framework/MobileR
 ios/MobileRTCScreenShare.xcframework/ios-arm64/MobileRTCScreenShare.framework/MobileRTCScreenShare
 ios/MobileRTCScreenShare.xcframework/ios-arm64_x86_64-simulator/MobileRTCScreenShare.framework/MobileRTCScreenShare
 node_modules
-config.bat
+.env
