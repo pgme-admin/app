@@ -1,8 +1,7 @@
 import 'package:flutter/widgets.dart';
 import 'package:pgme/core/models/selectable_document.dart';
-import 'package:pgme/features/notes/screens/epub_viewer_screen.dart';
-import 'package:pgme/features/notes/screens/pdf_viewer_screen_pdfrx.dart'
-    as pdfrx_reader;
+import 'package:pgme/core/services/reader_files_service.dart';
+import 'package:pgme/features/notes/widgets/versioned_reader.dart';
 
 /// Identifies the reader beside a video by format and document: another
 /// document (or a PDF after an EPUB) gets a new reader, while rotating or
@@ -28,22 +27,14 @@ Widget buildSplitDocumentReader(
   SelectableDocument document, {
   required VoidCallback onClose,
 }) {
-  if (document.isEpub) {
-    return EpubViewerScreen(
-      key: splitReaderKey(document),
-      documentId: document.id,
-      source: document.epubReaderSource,
-      title: document.title,
-      embedded: true,
-      onClose: onClose,
-    );
-  }
-  return pdfrx_reader.PdfViewerScreen(
+  return VersionedReader(
     key: splitReaderKey(document),
-    documentId: document.id,
-    source: document.pdfReaderSource,
-    title: document.title,
-    embedded: true,
+    item: ReaderItem(
+      id: document.id,
+      title: document.title,
+      format: document.format.name,
+      isEbook: document.source == DocumentSource.ebook,
+    ),
     onClose: onClose,
   );
 }

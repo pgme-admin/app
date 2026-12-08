@@ -36,7 +36,17 @@ class DownloadStalledException implements Exception {
 }
 
 /// What the server said about a video, with its message when it refused.
-typedef VideoAccessResult = ({OfflineAccessCheck result, String? message});
+typedef VideoAccessResult = ({
+  OfflineAccessCheck result,
+  String? message,
+  String? fileRevision,
+  DateTime? fileUpdatedAt,
+});
+
+/// A time the server sent (`file_updated_at`), or null when absent or not a
+/// time.
+DateTime? serverFileTime(Object? value) =>
+    value is String ? DateTime.tryParse(value) : null;
 
 class DownloadService {
   static final DownloadService _instance = DownloadService._internal();
@@ -102,21 +112,41 @@ class DownloadService {
       if (response.statusCode == 200 &&
           data is Map &&
           data['success'] == true) {
-        return (result: OfflineAccessCheck.allowed, message: null);
+        final payload = data['data'];
+        final playback = payload is Map ? payload['video'] : null;
+        return (
+          result: OfflineAccessCheck.allowed,
+          message: null,
+          fileRevision: playback is Map ? playback['file_revision'] as String? : null,
+          fileUpdatedAt:
+              playback is Map ? serverFileTime(playback['file_updated_at']) : null,
+        );
       }
-      return (result: OfflineAccessCheck.unknown, message: null);
+      return _unknownAccess;
     } on DioException catch (e) {
       final code = e.response?.statusCode;
-      if (code == 403 || code == 404) {
+      if (code == 401 || code == 403 || code == 404) {
         final data = e.response?.data;
         final message = data is Map ? data['message'] as String? : null;
-        return (result: OfflineAccessCheck.denied, message: message);
+        return (
+          result: OfflineAccessCheck.denied,
+          message: message,
+          fileRevision: null,
+          fileUpdatedAt: null,
+        );
       }
-      return (result: OfflineAccessCheck.unknown, message: null);
+      return _unknownAccess;
     } catch (_) {
-      return (result: OfflineAccessCheck.unknown, message: null);
+      return _unknownAccess;
     }
   }
+
+  static const VideoAccessResult _unknownAccess = (
+    result: OfflineAccessCheck.unknown,
+    message: null,
+    fileRevision: null,
+    fileUpdatedAt: null,
+  );
 
   /// Download a file with progress tracking and optional cancellation.
   ///
@@ -136,6 +166,7 @@ class DownloadService {
     required Function(double) onProgress,
     CancelToken? cancelToken,
     bool resume = false,
+    String? fileRevision,
     Future<String?> Function(int bytesToCome)? checkSpace,
   }) async {
     final dir = await _getDownloadsDir();
@@ -145,6 +176,7 @@ class DownloadService {
       url: url,
       partPath: '$filePath.part',
       cancelToken: cancelToken,
+      fileRevision: fileRevision,
       onProgress: (received, total) {
         if (total > 0) onProgress(received / total);
       },
@@ -152,8 +184,6 @@ class DownloadService {
     );
     try {
       await download.run(resume: resume);
-      final finalFile = File(filePath);
-      if (await finalFile.exists()) await finalFile.delete();
       await File('$filePath.part').rename(filePath);
       await ResumableDownload.forget('$filePath.part');
     } catch (e) {
@@ -242,6 +272,14 @@ class DownloadService {
     return file.exists();
   }
 
+  Future<List<String>> downloadedFileNames() async {
+    final dir = await _getDownloadsDir();
+    return dir.list(followLinks: false)
+        .where((entry) => entry is File)
+        .map((entry) => entry.uri.pathSegments.last)
+        .toList();
+  }
+
   /// Get path of a downloaded file (null if not downloaded)
   Future<String?> getDownloadedPath(String fileName) async {
     final dir = await _getDownloadsDir();
@@ -275,12 +313,14 @@ class ResumableDownload {
     required this.onProgress,
     this.cancelToken,
     this.checkSpace,
+    this.fileRevision,
     this.idleTimeout = const Duration(seconds: 60),
   });
 
   final Dio dio;
   final String url;
   final String partPath;
+  final String? fileRevision;
   final CancelToken? cancelToken;
   final void Function(int received, int total) onProgress;
   final Future<String?> Function(int bytesToCome)? checkSpace;
@@ -312,7 +352,11 @@ class ResumableDownload {
   Future<void> _writeMeta(String? etag, int total) async {
     try {
       await File(_metaPath(partPath))
-          .writeAsString(jsonEncode({'etag': etag, 'total': total}));
+          .writeAsString(jsonEncode({
+            'etag': etag,
+            'total': total,
+            if (fileRevision != null) 'file_revision': fileRevision,
+          }));
     } catch (_) {/* resume then simply starts again */}
   }
 
@@ -346,7 +390,7 @@ class ResumableDownload {
 
     // A part without notes (written before resume existed) cannot be
     // trusted to belong to the same file: start again.
-    if (existing > 0 && meta == null) existing = 0;
+    if (existing > 0 && (meta == null || meta['file_revision'] != fileRevision)) existing = 0;
     if (existing > 0 && knownTotal > 0 && existing == knownTotal) return;
 
     final headers = <String, String>{

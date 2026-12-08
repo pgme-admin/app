@@ -14,6 +14,7 @@ import 'package:provider/provider.dart';
 import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/services/bookmark_service.dart';
 import 'package:pgme/core/services/download_service.dart';
+import 'package:pgme/core/services/reader_files_service.dart';
 import 'package:pgme/core/services/ebook_access_service.dart';
 import 'package:pgme/core/services/api_service.dart';
 import 'package:pgme/core/services/storage_service.dart';
@@ -51,6 +52,8 @@ class EpubViewerScreen extends StatefulWidget {
   final String? documentId;
   final String? epubUrl;
   final String? source;
+  final OpenReaderFile? versionedFile;
+  final VoidCallback? onReloadFile;
   final String title;
 
   /// A file already on the device (a sample): opened as it is.
@@ -80,6 +83,8 @@ class EpubViewerScreen extends StatefulWidget {
     this.documentId,
     this.epubUrl,
     this.source,
+    this.versionedFile,
+    this.onReloadFile,
     this.title = 'Reader',
     this.filePath,
     this.sample,
@@ -104,13 +109,19 @@ class _ReaderMenu {
 class _EpubViewerScreenState extends State<EpubViewerScreen>
     with TickerProviderStateMixin, WidgetsBindingObserver {
   final EpubController _epubController = EpubController();
-  final BookmarkService _bookmarkService = BookmarkService();
+  late final BookmarkService _bookmarkService =
+      BookmarkService(readerEdition: widget.versionedFile?.edition);
+  String get _editionSuffix => widget.versionedFile?.edition == null
+      ? '' : '_${widget.versionedFile!.edition}';
+  String get _positionKey =>
+      'epub_position_${_readerUserId}_${widget.source ?? 'ebook'}_${widget.documentId}$_editionSuffix';
 
   String? _localPath;
   Timer? _readerTimeout;
   CancelToken? _downloadCancelToken;
   bool _isLoading = true;
   bool _isEpubReady = false;
+  bool _skipVersionedDownload = false;
   // Page-turn buttons (both platforms) fade after a few idle seconds so they
   // do not sit over the text; they stay tappable and come back when tapped.
   bool _pageButtonsDim = false;
@@ -521,11 +532,11 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
   /// Where the measured page size of this book in [layoutKey] is kept, so
   /// page numbers are the same every time the book is opened.
   String _pageSizePrefKey(String layoutKey) => 'epub_page_size_'
-      '${_bookmarkKey('${widget.documentId ?? widget.epubUrl ?? ''}|$layoutKey')}';
+      '${_bookmarkKey('${widget.documentId ?? widget.epubUrl ?? ''}$_editionSuffix|$layoutKey')}';
 
   /// Where the exact page count of each chapter in [layoutKey] is kept.
   String _pageCountsPrefKey(String layoutKey) => 'epub_page_counts_'
-      '${_bookmarkKey('${widget.documentId ?? widget.epubUrl ?? ''}|$layoutKey')}';
+      '${_bookmarkKey('${widget.documentId ?? widget.epubUrl ?? ''}$_editionSuffix|$layoutKey')}';
 
   void _showAppearanceSettings() {
     var guideTurnedOn = false;
@@ -769,15 +780,18 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
     _readerTimeout = Timer(const Duration(seconds: 90), () async {
       if (!mounted || _isEpubReady) return;
       // A ZIP may have a valid header but an unreadable EPUB package.
-      try {
-        await File(path).delete();
-      } catch (_) {}
+      if (path == widget.versionedFile?.localPath) {
+        _skipVersionedDownload = true;
+      } else {
+        try {
+          await File(path).delete();
+        } catch (_) {}
+      }
       final id = widget.documentId;
       final userId = _readerUserId;
       if (id != null && userId != null) {
         final prefs = await SharedPreferences.getInstance();
-        await prefs
-            .remove('epub_position_${userId}_${widget.source ?? 'ebook'}_$id');
+        await prefs.remove(_positionKey);
         _resumeCfi = null;
       }
       if (mounted)
@@ -898,13 +912,21 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       _attachStore(userId ?? 'guest');
       if (widget.documentId != null && userId != null) {
         final prefs = await SharedPreferences.getInstance();
-        _resumeCfi = prefs.getString(
-            'epub_position_${userId}_${widget.source ?? 'ebook'}_${widget.documentId}');
+        _resumeCfi = prefs.getString(_positionKey);
       }
       final id = widget.documentId;
       final isDocument = widget.source == 'document';
       final prefix = isDocument ? 'doc' : 'ebook';
-      if (id != null && userId != null) {
+      final versioned = widget.versionedFile;
+      if (versioned != null && userId != versioned.userId) {
+        throw StateError('The signed-in account changed.');
+      }
+      final savedPath = versioned?.localPath;
+      if (!_skipVersionedDownload && savedPath != null && await isEpubArchive(File(savedPath))) {
+        _showLocalEpub(savedPath);
+        return;
+      }
+      if (versioned == null && id != null && userId != null) {
         final downloadedPath = await DownloadService().getDownloadedPath(
             epubDownloadFileName(userId, id, isDocument: isDocument));
         if (downloadedPath != null) {
@@ -921,7 +943,9 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       // Revalidate access before using the temporary cache. A different user
       // on the same device must not open a previously viewed paid book.
       String? url;
-      if (id != null && isDocument) {
+      if (versioned != null) {
+        url = versioned.url;
+      } else if (id != null && isDocument) {
         final response =
             await ApiService().dio.get(ApiConstants.documentViewUrl(id));
         url = response.data['data']['url'] as String?;
@@ -931,24 +955,24 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
       } else {
         url = widget.epubUrl;
       }
-      if (url == null || url.isEmpty) throw StateError('No EPUB file URL');
       if (!mounted) return;
 
       // Uploads use a new object path, so a replaced book cannot reuse its
       // previous temporary copy. Query parameters on signed URLs are ignored.
-      final objectName = Uri.parse(url)
-          .pathSegments
-          .last
-          .replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+      final objectName = versioned?.cacheKey ??
+          Uri.parse(url ?? '').pathSegments.lastOrNull?.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+      if (objectName == null) throw StateError('No EPUB file URL');
       final dir = await getTemporaryDirectory();
-      final filePath =
-          '${dir.path}/pgme_epub_${prefix}_${id ?? 'external'}_$objectName.epub';
+      final filePath = versioned != null
+          ? '${dir.path}/pgme_epub_$objectName.epub'
+          : '${dir.path}/pgme_epub_${prefix}_${id ?? 'external'}_$objectName.epub';
       final file = File(filePath);
       if (await isEpubArchive(file)) {
         _showLocalEpub(filePath);
         return;
       }
       if (await file.exists()) await file.delete();
+      if (url == null || url.isEmpty) throw const NoConnectionException();
 
       partFile =
           File('$filePath.part.${DateTime.now().microsecondsSinceEpoch}');
@@ -989,7 +1013,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
     if (_storeAttached || !mounted) return;
     _storeAttached = true;
     final store = _store = EpubAnnotationStore.acquire(
-        documentId: widget.documentId, userId: userId);
+        documentId: widget.documentId, userId: userId, readerEdition: widget.versionedFile?.edition);
     store
       ..pageOf = ((cfi) async =>
           (await EpubReaderBridge.describe(_epubController, [cfi]))
@@ -3082,7 +3106,7 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
                     value.startCfi.isNotEmpty) {
                   unawaited(SharedPreferences.getInstance().then((prefs) =>
                       prefs.setString(
-                          'epub_position_${_readerUserId}_${widget.source ?? 'ebook'}_${widget.documentId}',
+                          _positionKey,
                           value.startCfi)));
                 }
                 setState(() {
@@ -3451,6 +3475,10 @@ class _EpubViewerScreenState extends State<EpubViewerScreen>
           onPressed: () {
             if (_isSample && widget.sample!.onRetry != null) {
               widget.sample!.onRetry!();
+              return;
+            }
+            if (widget.versionedFile?.localPath == null && widget.onReloadFile != null) {
+              widget.onReloadFile!();
               return;
             }
             setState(() {

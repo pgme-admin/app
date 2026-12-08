@@ -10,6 +10,7 @@ import 'package:pgme/core/theme/app_theme.dart';
 import 'package:pgme/core/routes/app_router.dart';
 import 'package:pgme/core/providers/theme_provider.dart';
 import 'package:pgme/core/services/pdf_cache_service.dart';
+import 'package:pgme/core/services/reader_files_service.dart';
 import 'package:pgme/core/utils/pdf_engine_policy.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
@@ -141,6 +142,8 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     // fire-and-forget — failures are swallowed inside the service.
     unawaited(PdfCacheService.cleanupExpired());
     unawaited(PdfCacheService.pruneToSizeLimit());
+    // Unfinished book and note downloads left when the app was closed.
+    unawaited(ReaderFilesService.shared.removeStalePartials());
   }
 
   @override

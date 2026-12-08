@@ -29,6 +29,9 @@ class HighlightRequestException implements Exception {
 }
 
 class HighlightService {
+  HighlightService({this.readerEdition});
+
+  final String? readerEdition;
   final ApiService _apiService = ApiService();
 
   HighlightRequestException _failure(DioException e) =>
@@ -36,17 +39,21 @@ class HighlightService {
           statusCode: e.response?.statusCode);
 
   /// Get all highlights for a document
-  Future<List<Map<String, dynamic>>> getHighlights(String documentId) async =>
-      (await getHighlightsPage(documentId)).highlights;
+  Future<List<Map<String, dynamic>>> getHighlights(String documentId, {bool includeEditions = false}) async =>
+      (await getHighlightsPage(documentId, includeEditions: includeEditions)).highlights;
 
   /// The highlights of a document and what the server accepts (`sync`, null
   /// for servers before 27 Nov 2026).
   Future<({List<Map<String, dynamic>> highlights, Map<String, dynamic>? sync})>
-      getHighlightsPage(String documentId) async {
+      getHighlightsPage(String documentId, {bool includeEditions = false}) async {
     try {
       final response = await _apiService.dio.get(
         ApiConstants.documentHighlights,
-        queryParameters: {'document_id': documentId},
+        queryParameters: {
+          'document_id': documentId,
+          if (readerEdition != null) 'reader_edition': readerEdition,
+          if (includeEditions) 'include_editions': 'true',
+        },
       );
 
       if (response.statusCode == 200 && response.data['success'] == true) {
@@ -91,6 +98,7 @@ class HighlightService {
         data: {
           'document_id': documentId,
           'page_number': pageNumber,
+          if (readerEdition != null) 'reader_edition': readerEdition,
           'start_offset': startOffset,
           'end_offset': endOffset,
           'highlighted_text': highlightedText,

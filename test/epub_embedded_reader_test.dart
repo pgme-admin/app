@@ -103,6 +103,12 @@ class FakeServer implements HttpClientAdapter {
           data = row;
           status = 201;
       }
+    } else if (path.endsWith('/book1/view-url') || path.endsWith('/doc1/view-url')) {
+      data = {
+        'url': 'https://downloads.example/owned.epub',
+        'file_format': 'epub',
+        'file_revision': 'a' * 64,
+      };
     } else if (path.contains('view-url')) {
       // Not bought (a sample-only e-book) or a locked document.
       status = 403;
@@ -149,7 +155,18 @@ void main() {
 
   setUp(() {
     EpubAnnotationStore.resetForTest();
-    SharedPreferences.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({
+      for (final doc in [epubBook, epubNote])
+        'reader_download_u1_${doc.source == DocumentSource.ebook ? 'ebook' : 'doc'}_${doc.id}':
+          jsonEncode({
+            'id': doc.id,
+            'title': doc.title,
+            'format': 'epub',
+            'ebook': doc.source == DocumentSource.ebook,
+            'revision': 'a' * 64,
+            'fileName': 'reader_u1_${doc.source == DocumentSource.ebook ? 'ebook' : 'doc'}_${doc.id}_${'a' * 64}.epub',
+          }),
+    });
     dir = Directory.systemTemp.createTempSync('pgme_split_reader_test');
     server = FakeServer();
     InAppWebViewPlatform.instance = _NoWebView();
@@ -171,6 +188,8 @@ void main() {
     for (final name in [
       epubDownloadFileName('u1', 'book1', isDocument: false),
       epubDownloadFileName('u1', 'doc1', isDocument: true),
+      'reader_u1_ebook_book1_${'a' * 64}.epub',
+      'reader_u1_doc_doc1_${'a' * 64}.epub',
     ]) {
       File('${downloads.path}/$name')
           .writeAsBytesSync([0x50, 0x4b, 0x03, 0x04, 0, 0]);
@@ -406,6 +425,15 @@ void main() {
       await closeAll(tester);
     });
 
+    testWidgets('a stale PDF listing opens the live EPUB edition', (tester) async {
+      final staleListing = SelectableDocument.fromEbook(EbookAccessModel(
+        purchaseId: 'p1', bookId: 'book1', title: 'Essentials of Medicine', ebookFileFormat: 'pdf',
+      ));
+      await pumpPane(tester, staleListing);
+      expect(find.byType(EpubViewerScreen), findsOneWidget);
+      await closeAll(tester);
+    });
+
     testWidgets(
         'rotating and dragging the divider keep the open book; another '
         'document gets a new reader; closing disposes it', (tester) async {
@@ -438,7 +466,10 @@ void main() {
         child: MaterialApp(
             home: splitView(buildSplitDocumentReader(epubNote, onClose: () {}))),
       ));
-      await settle(tester, 4);
+      for (var i = 0; i < 60 && find.byType(EpubViewerScreen).evaluate().isEmpty; i++) {
+        await settle(tester, 1);
+      }
+      expect(find.byType(EpubViewerScreen), findsOneWidget);
       expect(tester.state(find.byType(EpubViewerScreen)), isNot(same(state)));
       expect(tester.widget<EpubViewerScreen>(find.byType(EpubViewerScreen))
           .source, 'document');

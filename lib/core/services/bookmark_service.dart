@@ -3,14 +3,21 @@ import 'package:pgme/core/constants/api_constants.dart';
 import 'package:pgme/core/services/api_service.dart';
 
 class BookmarkService {
+  BookmarkService({this.readerEdition});
+
+  final String? readerEdition;
   final ApiService _apiService = ApiService();
 
   /// Get all bookmarks for a document
-  Future<List<Map<String, dynamic>>> getBookmarks(String documentId) async {
+  Future<List<Map<String, dynamic>>> getBookmarks(String documentId, {bool includeEditions = false}) async {
     try {
       final response = await _apiService.dio.get(
         ApiConstants.documentBookmarks,
-        queryParameters: {'document_id': documentId},
+        queryParameters: {
+          'document_id': documentId,
+          if (readerEdition != null) 'reader_edition': readerEdition,
+          if (includeEditions) 'include_editions': 'true',
+        },
       );
 
       if (response.statusCode == 200 && response.data['success'] == true) {
@@ -41,6 +48,7 @@ class BookmarkService {
     final data = {
       'document_id': documentId,
       'page_number': pageNumber,
+      if (readerEdition != null) 'reader_edition': readerEdition,
       if (note != null) 'note': note,
       if (location != null) 'location': location,
       if (clientId != null) 'client_id': clientId,
