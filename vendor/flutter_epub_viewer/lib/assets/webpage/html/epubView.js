@@ -40,6 +40,9 @@ function loadBook(data, cfi, initialXPath, manager, flow, spread, snap, allowScr
     defaultDirection: direction
   });
 
+  // PGME patch: every chapter shows the colours of the reader's theme.
+  rendition.hooks.content.register(followReaderScheme);
+
   // Apply initial theme
   updateTheme(backgroundColor, foregroundColor, customCss);
 
@@ -1512,7 +1515,10 @@ function loadBook(data, cfi, initialXPath, manager, flow, spread, snap, allowScr
   });
   rendition.themes.fontSize(fontSize + "px");
   //set background and foreground color
-  updateTheme(backgroundColor, foregroundColor);
+  // PGME patch: keep the app's custom CSS. Upstream left it out here, so the
+  // reader's page colour and saved font, weight and spacing were lost as soon
+  // as a book opened.
+  updateTheme(backgroundColor, foregroundColor, customCss);
 }
 
 window.addEventListener("flutterInAppWebViewPlatformReady", function (event) {
@@ -2151,11 +2157,198 @@ function updateTheme(backgroundColor, foregroundColor, customCss) {
     Object.assign(rules, customCss);
   }
 
+  // PGME patch: the reader's theme, from the app's 'html, body' rule.
+  var page = rules["html, body"];
+  var scheme = /dark|light/.exec((page && page["color-scheme"]) || "");
+  readerScheme = scheme ? scheme[0] : null;
+
+  // PGME patch: epub.js adds a theme's rules after the ones already in the
+  // page, so an old theme's rules stayed (links kept their dark-page colour on
+  // a light page, bold stayed on). Start clean.
+  rendition.getContents().forEach(function (contents) {
+    var old = contents.document &&
+      contents.document.getElementById("epubjs-inserted-css-user-theme");
+    if (old) old.remove();
+  });
+
   // Update theme if there are rules
   if (Object.keys(rules).length > 0) {
     rendition.themes.register("user-theme", rules);
     rendition.themes.select("user-theme");
   }
+  rendition.getContents().forEach(followReaderScheme);
+}
+
+// PGME patch: a book may carry its own dark colours for phones in dark mode
+// (@media (prefers-color-scheme: dark)). The page follows the reader's theme
+// instead, so on a light page in a phone set to dark those pale colours were
+// unreadable, and on a dark page in a phone set to light they were missing.
+// Those conditions are answered from the reader's theme ('light' or 'dark');
+// null leaves the book alone.
+var readerScheme = null;
+
+function readerSchemeMedia(text) {
+  return text.replace(
+    /\(\s*prefers-color-scheme\s*(?::\s*([a-z-]+)\s*)?\)/gi,
+    function (all, wanted) {
+      var on = !wanted || wanted.toLowerCase() === readerScheme;
+      return on ? "(min-width: 0px)" : "(min-width: 1000000px)";
+    });
+}
+
+// Every place in a chapter that asks for the phone's scheme. Places found
+// before are kept with the book's own wording, to switch back and forth.
+function schemeConditions(doc) {
+  var found = doc.pgmeSchemeConditions || (doc.pgmeSchemeConditions = []);
+  function add(text, set) {
+    if (/prefers-color-scheme/i.test(text || "")) found.push({ text: text, set: set });
+  }
+  function addMedia(media) {
+    if (media) add(media.mediaText, function (value) { media.mediaText = value; });
+  }
+  function scan(sheet) {
+    try {
+      addMedia(sheet.media);
+      scanRules(sheet.cssRules);
+    } catch (e) {
+      // A stylesheet the page may not read.
+    }
+  }
+  function scanRules(rules) {
+    for (var i = 0; rules && i < rules.length; i++) {
+      var rule = rules[i];
+      addMedia(rule.media);
+      if (rule.styleSheet) scan(rule.styleSheet);
+      scanRules(rule.cssRules);
+    }
+  }
+  Array.prototype.forEach.call(doc.styleSheets, scan);
+  Array.prototype.forEach.call(doc.querySelectorAll("source[media]"), function (el) {
+    add(el.getAttribute("media"), function (value) { el.setAttribute("media", value); });
+  });
+  return found;
+}
+
+function followReaderScheme(contents) {
+  var doc = contents && contents.document;
+  if (!doc || !readerScheme) return;
+  try {
+    schemeConditions(doc).forEach(function (condition) {
+      condition.set(readerSchemeMedia(condition.text));
+    });
+  } catch (e) {
+    console.error("Error applying the reader's colours:", e);
+  }
+  try {
+    keepTextReadable(doc);
+  } catch (e) {
+    console.error("Error keeping text readable:", e);
+  }
+}
+
+// PGME patch: books are coloured for white paper. In the reader's Dark theme
+// navy headings vanished into the page, and the theme's white text vanished
+// into the pale rows of tables. Such text keeps its hue but is made lighter or
+// darker until it stands out from what it is printed on. Other themes show the
+// book's colours as they are.
+var READABLE_CONTRAST = 4.5;
+
+function keepTextReadable(doc) {
+  var view = doc.defaultView;
+  Array.prototype.forEach.call(doc.querySelectorAll("[data-pgme-ink]"), function (el) {
+    var own = el.getAttribute("data-pgme-ink");
+    el.style.removeProperty("color");
+    if (own) {
+      var parts = own.split("|");
+      el.style.setProperty("color", parts[0], parts[1] || "");
+    }
+    if (!el.getAttribute("style")) el.removeAttribute("style");
+    el.removeAttribute("data-pgme-ink");
+  });
+  // A fixed-layout page is a picture with text placed on it.
+  var about = book.packaging && book.packaging.metadata;
+  var fixed = rendition.settings.layout === "pre-paginated" ||
+    (about && about.layout === "pre-paginated");
+  if (readerScheme !== "dark" || !doc.body || fixed) return;
+
+  var papers = new Map();
+  // The colour behind an element; null when it cannot be told.
+  function paperOf(el) {
+    if (papers.has(el)) return papers.get(el);
+    var style = view.getComputedStyle(el), paper = null;
+    var own = cssRgb(style.backgroundColor);
+    if (style.backgroundImage !== "none" || /absolute|fixed/.test(style.position)) {
+      paper = null;
+    } else if (own && own.alpha >= 0.5) {
+      paper = own;
+    } else if (el.parentElement) {
+      paper = paperOf(el.parentElement);
+    }
+    papers.set(el, paper);
+    return paper;
+  }
+
+  var changes = [], seen = new Set();
+  var walker = doc.createTreeWalker(doc.body, 4 /* text */);
+  while (walker.nextNode()) {
+    var el = walker.currentNode.parentElement;
+    if (!el || seen.has(el) || !/\S/.test(walker.currentNode.nodeValue)) continue;
+    seen.add(el);
+    // Figures keep their own colours.
+    if (!el.style || el.namespaceURI !== "http://www.w3.org/1999/xhtml" || el.closest("svg")) continue;
+    var ink = cssRgb(view.getComputedStyle(el).color), paper = paperOf(el);
+    if (!ink || !paper || ink.alpha < 0.5 || contrastOf(ink, paper) >= READABLE_CONTRAST) continue;
+    changes.push({ el: el, ink: readableInk(ink, paper) });
+  }
+  changes.forEach(function (change) {
+    var style = change.el.style, own = style.getPropertyValue("color");
+    change.el.setAttribute("data-pgme-ink",
+      own ? own + "|" + style.getPropertyPriority("color") : "");
+    style.setProperty("color", change.ink, "important");
+  });
+}
+
+function cssRgb(text) {
+  var m = /^rgba?\(([^)]+)\)$/.exec(text || "");
+  if (!m) return null;
+  var n = m[1].split(/[\s,\/]+/).map(parseFloat);
+  return { r: n[0], g: n[1], b: n[2], alpha: n.length > 3 ? n[3] : 1 };
+}
+
+function luminanceOf(c) {
+  function channel(v) {
+    v /= 255;
+    return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  }
+  return 0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b);
+}
+
+function contrastOf(a, b) {
+  var x = luminanceOf(a), y = luminanceOf(b);
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+}
+
+// The nearest shade of [ink] that reads well on [paper].
+function readableInk(ink, paper) {
+  var lighten = luminanceOf(paper) < 0.18;
+  var max = Math.max(ink.r, ink.g, ink.b), min = Math.min(ink.r, ink.g, ink.b);
+  // Black, grey and white have no hue to keep.
+  var target = lighten ? { r: 241, g: 241, b: 241 } : { r: 28, g: 28, b: 30 };
+  if (max - min > 24) {
+    for (var step = 1; step < 20; step++) {
+      var mix = step / 20, end = lighten ? 255 : 0;
+      var shade = {
+        r: ink.r + (end - ink.r) * mix,
+        g: ink.g + (end - ink.g) * mix,
+        b: ink.b + (end - ink.b) * mix,
+      };
+      if (contrastOf(shade, paper) >= READABLE_CONTRAST) {
+        target = shade;
+        break;
+      }
+    }
+  }
+  return "rgb(" + [target.r, target.g, target.b].map(Math.round).join(", ") + ")";
 }
 
 const makeRangeCfi = (a, b) => {

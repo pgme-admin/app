@@ -159,6 +159,10 @@ EpubTheme epubReadingTheme(
     'html, body': <String, String>{
       'background-color': backgroundCss,
       'color': foregroundCss,
+      // Also tells the book page which of the book's own colours to use
+      // (see followReaderScheme in epubView.js): the reader's theme decides,
+      // not the phone's dark mode.
+      'color-scheme': dark ? 'dark !important' : 'light !important',
     },
   };
   if (dark) {
