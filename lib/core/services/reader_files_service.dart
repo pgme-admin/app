@@ -43,11 +43,17 @@ class ReaderItem {
 }
 
 class SavedReaderFile {
-  const SavedReaderFile(this.item, this.fileName, this.edition);
+  const SavedReaderFile(this.item, this.fileName, this.edition,
+      {this.checked = true});
 
   final ReaderItem item;
   final String fileName;
   final String? edition;
+
+  /// Known to be the file of [item]'s revision. False for a copy app 2.0.8
+  /// or earlier saved that nothing contradicts but nothing confirms either:
+  /// it is used, not recorded, and checked again on opening.
+  final bool checked;
 
   /// Saved by app 2.0.8 or earlier, with no revision: whether it is the live
   /// file is judged when the server is reachable (see [legacyCopyIsCurrent]).
@@ -93,21 +99,32 @@ class ReaderFileBusy implements Exception {
 }
 
 /// Whether a copy saved without a revision (app 2.0.8 and earlier) is the
-/// live file. With its download time: current unless the server put a file
-/// live after it ([fileUpdatedAt]). Without one: the same size as the
-/// server's file, to 0.02 MB. When nothing can be compared it is kept as
-/// current; a copy is never thrown away because the check could not run.
+/// live file: false when anything known shows it is not.
+///
+/// - The server put a file live after the copy was downloaded
+///   ([fileUpdatedAt]; unknown for files replaced before 7 Dec 2026).
+/// - The sizes differ: to the byte when the stored file was asked
+///   ([serverBytes]), else to the 0.01 MB the server rounds to.
+///
+/// When nothing can be compared it is kept as current; a copy is never
+/// thrown away because the check could not run. A copy wrongly called
+/// outdated costs one download; one wrongly called current stays old.
 bool legacyCopyIsCurrent({
   DateTime? downloadedAt,
-  double? localMb,
+  int? localBytes,
   DateTime? fileUpdatedAt,
   double? serverMb,
+  int? serverBytes,
 }) {
-  if (downloadedAt != null) {
-    return fileUpdatedAt == null || !fileUpdatedAt.isAfter(downloadedAt);
+  if (downloadedAt != null &&
+      fileUpdatedAt != null &&
+      fileUpdatedAt.isAfter(downloadedAt)) {
+    return false;
   }
-  if (localMb != null && serverMb != null) {
-    return (localMb - serverMb).abs() <= 0.02;
+  if (localBytes == null) return true;
+  if (serverBytes != null) return localBytes == serverBytes;
+  if (serverMb != null) {
+    return (localBytes / 1048576 - serverMb).abs() <= 0.0101;
   }
   return true;
 }
@@ -157,7 +174,9 @@ class ReaderFilesService extends ChangeNotifier {
     Future<Map<String, dynamic>> Function(ReaderItem)? fetchFile,
     Future<String?> Function()? currentUser,
     Future<void> Function(String userId, String documentId)? syncNotes,
+    Future<LiveFileFacts?> Function(String url)? liveFile,
   })  : _fetchFile = fetchFile ?? _getFile,
+        _liveFile = liveFile ?? DownloadService().liveFileFacts,
         _currentUser = currentUser ?? StorageService().getUserId,
         _syncNotes = syncNotes ?? _syncAllEditions;
 
@@ -165,6 +184,7 @@ class ReaderFilesService extends ChangeNotifier {
   final Future<Map<String, dynamic>> Function(ReaderItem) _fetchFile;
   final Future<String?> Function() _currentUser;
   final Future<void> Function(String userId, String documentId) _syncNotes;
+  final Future<LiveFileFacts?> Function(String url) _liveFile;
   final _disk = DownloadService();
 
   /// Per-account keys being saved, updated or deleted.
@@ -314,7 +334,8 @@ class ReaderFilesService extends ChangeNotifier {
         _encode(SavedReaderFile(latest, '', annotationEdition)));
     final copy = saved == null
         ? null
-        : await _judgeLegacy(prefs, userId, saved, latest, annotationEdition);
+        : await _judgeLegacy(prefs, userId, saved, latest, annotationEdition,
+            url: url);
     final path = copy != null && copy.matches(latest)
         ? await _disk.getDownloadedPath(copy.fileName)
         : null;
@@ -335,7 +356,9 @@ class ReaderFilesService extends ChangeNotifier {
     if (saved != null &&
         saved.item.key == item.key &&
         (saved.fileName == _filename(userId, saved.item) ||
-            saved.fileName == _legacyName(userId, saved.item)) &&
+            // A 2.0.8 copy recorded by the first 2.0.9 builds, which did
+            // not check it, is judged again.
+            saved.checked && saved.fileName == _legacyName(userId, saved.item)) &&
         await _disk.isDownloaded(saved.fileName)) {
       return saved;
     }
@@ -364,9 +387,16 @@ class ReaderFilesService extends ChangeNotifier {
 
   /// A copy saved without a revision that is the live file ([latest]) is
   /// recorded under the latest revision (its file keeps its name), so later
-  /// checks compare revisions. Anything else is answered unchanged.
+  /// checks compare revisions. One that is known to be older is answered
+  /// unchanged.
+  ///
+  /// The server does not know when files replaced before 7 Dec 2026 went
+  /// live. For those the stored file itself is asked ([url], its signed
+  /// link); without an answer the copy is used but not recorded, so it is
+  /// asked again next time.
   Future<SavedReaderFile> _judgeLegacy(SharedPreferences prefs, String userId,
-      SavedReaderFile saved, ReaderItem latest, String? edition) async {
+      SavedReaderFile saved, ReaderItem latest, String? edition,
+      {String? url}) async {
     if (!saved.isLegacy ||
         !_validRevision(latest.revision) ||
         saved.item.format != latest.format) {
@@ -376,23 +406,33 @@ class ReaderFilesService extends ChangeNotifier {
     if (path == null) return saved;
     final file = File(path);
     DateTime? downloadedAt;
-    double? localMb;
+    int? localBytes;
     try {
       downloadedAt = await file.lastModified();
-    } on FileSystemException {
-      try {
-        localMb = await file.length() / 1048576;
-      } on FileSystemException {
-        localMb = null;
-      }
+      localBytes = await file.length();
+    } on FileSystemException catch (error) {
+      debugPrint('Could not read the offline copy: $error');
     }
-    final current = legacyCopyIsCurrent(
-      downloadedAt: downloadedAt,
-      localMb: localMb,
-      fileUpdatedAt: latest.updatedAt,
-      serverMb: latest.sizeMb,
-    );
-    if (!current || await _currentUser() != userId) return saved;
+    bool isCurrent([LiveFileFacts? live]) => legacyCopyIsCurrent(
+          downloadedAt: downloadedAt,
+          localBytes: localBytes,
+          fileUpdatedAt: latest.updatedAt ?? live?.storedAt,
+          serverMb: latest.sizeMb,
+          serverBytes: live?.bytes,
+        );
+    if (!isCurrent()) return saved;
+    final bool checked;
+    if (downloadedAt != null && latest.updatedAt != null) {
+      checked = true;
+    } else {
+      final live = url == null ? null : await _liveFile(url);
+      if (live != null && !isCurrent(live)) return saved;
+      checked = live != null;
+    }
+    if (await _currentUser() != userId) return saved;
+    if (!checked) {
+      return SavedReaderFile(latest, saved.fileName, null, checked: false);
+    }
     final adopted = SavedReaderFile(latest, saved.fileName, edition);
     try {
       if (!await prefs.setString(_key(userId, latest), _encode(adopted))) {
@@ -617,8 +657,12 @@ class ReaderFilesService extends ChangeNotifier {
         if (saved == null) continue;
         final copy = await _judgeLegacy(
             prefs, userId, saved, item, _viewedEdition(prefs, userId, item));
-        if (copy.matches(item)) continue;
+        if (copy.matches(item) && copy.checked) continue;
         try {
+          // Not known for sure: ask the stored file, quietly.
+          if (copy.matches(item) && !(await open(item)).updateAvailable) {
+            continue;
+          }
           await save(item);
         } on ReaderFileBusy {
           continue;
@@ -649,6 +693,13 @@ class ReaderFilesService extends ChangeNotifier {
       if (saved == null) return;
       await _disk.deleteDownload(saved.fileName);
       await prefs.remove(key);
+      // A copy app 2.0.8 saved of an earlier format (the PDF a chapter was
+      // before its EPUB) goes too, or it would come back in its place.
+      for (var older = await _legacy(userId, item);
+          older != null;
+          older = await _legacy(userId, item)) {
+        await _disk.deleteDownload(older.fileName);
+      }
       notifyListeners();
     } finally {
       _updating.remove(key);
@@ -697,6 +748,7 @@ class ReaderFilesService extends ChangeNotifier {
         'revision': value.item.revision,
         'edition': value.edition,
         'fileName': value.fileName,
+        'checked': value.checked,
       });
 
   SavedReaderFile? _read(String? value) {
@@ -718,6 +770,8 @@ class ReaderFilesService extends ChangeNotifier {
             revision: revision as String),
         data['fileName'] as String,
         _validRevision(data['edition']) ? data['edition'] as String : null,
+        checked: data['checked'] == true ||
+            (data['fileName'] as String).startsWith('reader_'),
       );
     } on FormatException {
       return null;

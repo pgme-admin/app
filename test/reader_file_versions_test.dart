@@ -26,6 +26,8 @@ void main() {
   late Map<String, Map<String, dynamic>> files;
   late String userId;
   late List<String> notesSent;
+  late List<String> asked;
+  LiveFileFacts? stored;
   DioException? failure;
 
   DioException serverError(int status) {
@@ -61,7 +63,13 @@ void main() {
     failure = null;
     files = {};
     notesSent = [];
+    asked = [];
+    stored = null;
     service = ReaderFilesService(
+      liveFile: (url) async {
+        asked.add(url);
+        return stored;
+      },
       currentUser: () async => userId,
       fetchFile: (item) async {
         if (failure case final error?) throw error;
@@ -148,7 +156,7 @@ void main() {
 
   String iso(DateTime time) => time.toUtc().toIso8601String();
 
-  test('legacy rule: download time first, then size, else current', () {
+  test('legacy rule: anything that shows it is older decides', () {
     final saved = DateTime(2026, 11, 20);
     expect(legacyCopyIsCurrent(downloadedAt: saved), isTrue);
     expect(
@@ -159,16 +167,43 @@ void main() {
         legacyCopyIsCurrent(
             downloadedAt: saved, fileUpdatedAt: DateTime(2026, 11, 21)),
         isFalse);
-    // The size decides only without a download time.
+    const mb = 1048576;
+    // A different size is a different file, whatever the dates say.
     expect(
         legacyCopyIsCurrent(
             downloadedAt: saved,
             fileUpdatedAt: DateTime(2026, 11, 19),
-            localMb: 1,
+            localBytes: mb,
             serverMb: 9),
+        isFalse);
+    // No replacement date (files replaced before 7 Dec 2026).
+    expect(
+        legacyCopyIsCurrent(
+            downloadedAt: saved, localBytes: 5 * mb, serverMb: 6.22),
+        isFalse);
+    // The server's size is rounded to 0.01 MB: 6518020 bytes is 6.22 MB.
+    expect(
+        legacyCopyIsCurrent(
+            downloadedAt: saved, localBytes: 6518020, serverMb: 6.22),
         isTrue);
-    expect(legacyCopyIsCurrent(localMb: 4.31, serverMb: 4.32), isTrue);
-    expect(legacyCopyIsCurrent(localMb: 4.31, serverMb: 4.40), isFalse);
+    expect(
+        legacyCopyIsCurrent(
+            localBytes: (4.31 * mb).round(), serverMb: 4.32),
+        isTrue);
+    expect(
+        legacyCopyIsCurrent(
+            localBytes: (4.31 * mb).round(), serverMb: 4.40),
+        isFalse);
+    // The stored file's own size is exact.
+    expect(
+        legacyCopyIsCurrent(
+            downloadedAt: saved,
+            localBytes: 6518020,
+            serverMb: 6.22,
+            serverBytes: 6518021),
+        isFalse);
+    expect(
+        legacyCopyIsCurrent(localBytes: 6518020, serverBytes: 6518020), isTrue);
     expect(legacyCopyIsCurrent(serverMb: 4.40), isTrue);
     expect(legacyCopyIsCurrent(), isTrue);
   });
@@ -235,23 +270,187 @@ void main() {
     expect((await service.open(item)).localPath, updated.localPath);
   });
 
-  test('a 2.0.8 EPUB with no replacement time on the server is current',
-      () async {
-    const book = ReaderItem(
-        id: 'book1', title: 'Course book', format: 'epub', isEbook: true);
-    final name = epubDownloadFileName('u1', 'book1', isDocument: false);
-    final legacy = File('${downloadsDir().path}/$name')..writeAsBytesSync(epub);
+  // ── Files replaced before 7 Dec 2026: the server has no date for them ─
+
+  const chapter = ReaderItem(
+      id: 'd3', title: 'Healthcare Management', format: 'epub');
+  final newChapter =
+      Uint8List.fromList([0x50, 0x4b, 0x03, 0x04, 9, 9, 9, 9, 9, 9]);
+
+  /// The copy 2.0.8 saved of [chapter], and the server's answer for it.
+  File savedChapter({double? serverMb}) {
     file = {
-      'url': 'https://files.example/book-one.epub?signature=x',
+      'url': 'https://files.example/chapter-new.epub?signature=x',
+      'title': 'Healthcare Management',
       'file_format': 'epub',
       'file_revision': 'c' * 64,
+      'reader_edition': 'c' * 64,
       'file_updated_at': null,
-      'file_size_mb': 9.5,
+      'file_size_mb': serverMb,
     };
-    final opened = await service.open(book);
+    final name = epubDownloadFileName('u1', 'd3', isDocument: true);
+    return File('${downloadsDir().path}/$name')
+      ..writeAsBytesSync(epub)
+      ..setLastModifiedSync(DateTime.now().subtract(const Duration(days: 20)));
+  }
+
+  test('a saved chapter of another size than the live one is updated on opening',
+      () async {
+    final legacy = savedChapter(serverMb: 6.22);
+    final opened = await service.open(chapter);
+    expect(opened.updateAvailable, isTrue);
+    expect(opened.localPath, isNull);
+    expect(asked, isEmpty);
+
+    DownloadService().downloadDio.httpClientAdapter = FileServer(newChapter);
+    final updated = await service.saveOpened(opened);
+    expect(File(updated.localPath!).readAsBytesSync(), newChapter);
+    expect(legacy.existsSync(), isFalse);
+    expect((await service.open(chapter)).updateAvailable, isFalse);
+  });
+
+  test(
+      'a saved chapter whose rounded size matches is told apart by the stored '
+      'file: its exact size, or the day it was stored', () async {
+    final legacy = savedChapter(serverMb: 0);
+    stored = (bytes: newChapter.length, storedAt: null);
+    expect((await service.open(chapter)).updateAvailable, isTrue);
+    expect(asked, ['https://files.example/chapter-new.epub?signature=x']);
+
+    stored = (
+      bytes: epub.length,
+      storedAt: DateTime.now().subtract(const Duration(days: 2))
+    );
+    expect((await service.open(chapter)).updateAvailable, isTrue);
+
+    // The same file, stored before it was downloaded: kept, and not asked
+    // about again.
+    stored = (
+      bytes: epub.length,
+      storedAt: DateTime.now().subtract(const Duration(days: 30))
+    );
+    final current = await service.open(chapter);
+    expect(current.localPath, legacy.path);
+    expect(current.updateAvailable, isFalse);
+    asked.clear();
+    expect((await service.open(chapter)).localPath, legacy.path);
+    expect(asked, isEmpty);
+  });
+
+  test('when the stored file cannot be asked the copy opens, and is asked again',
+      () async {
+    final legacy = savedChapter();
+    final opened = await service.open(chapter);
     expect(opened.localPath, legacy.path);
     expect(opened.updateAvailable, isFalse);
     expect(opened.download!.matches(opened.item), isTrue);
+
+    stored = (bytes: newChapter.length, storedAt: null);
+    expect((await service.open(chapter)).updateAvailable, isTrue);
+    expect(asked, hasLength(2));
+  });
+
+  test('a copy the first 2.0.9 build wrongly took for the latest is updated',
+      () async {
+    final legacy = savedChapter();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+        'reader_download_u1_doc_d3',
+        '{"id":"d3","title":"Healthcare Management","format":"epub",'
+            '"ebook":false,"revision":"${'c' * 64}","edition":"${'c' * 64}",'
+            '"fileName":"${legacy.uri.pathSegments.last}"}');
+    stored = (bytes: newChapter.length, storedAt: null);
+    final opened = await service.open(chapter);
+    expect(opened.updateAvailable, isTrue);
+
+    DownloadService().downloadDio.httpClientAdapter = FileServer(newChapter);
+    final updated = await service.saveOpened(opened);
+    expect(File(updated.localPath!).readAsBytesSync(), newChapter);
+    expect(legacy.existsSync(), isFalse);
+
+    // Offline it stays the new one.
+    offline();
+    expect(File((await service.open(chapter)).localPath!).readAsBytesSync(),
+        newChapter);
+  });
+
+  test('a copy saved by 2.0.9 itself is never asked about', () async {
+    expect(await service.save(item), isTrue);
+    final prefs = await SharedPreferences.getInstance();
+    // As build 53 wrote it, without the mark.
+    final record = prefs.getString('reader_download_u1_ebook_book1')!;
+    await prefs.setString('reader_download_u1_ebook_book1',
+        record.replaceFirst(',"checked":true', ''));
+    expect((await service.open(item)).localPath, isNotNull);
+    await service.updateOutdated([
+      ReaderItem(
+          id: 'book1',
+          title: 'Course book',
+          format: 'pdf',
+          isEbook: true,
+          revision: 'a' * 64),
+    ]);
+    expect(asked, isEmpty);
+  });
+
+  test('the list updates a wrongly kept chapter in the background', () async {
+    final legacy = savedChapter();
+    stored = (bytes: newChapter.length, storedAt: null);
+    DownloadService().downloadDio.httpClientAdapter = FileServer(newChapter);
+    await service.updateOutdated([
+      ReaderItem(
+          id: 'd3',
+          title: 'Healthcare Management',
+          format: 'epub',
+          revision: 'c' * 64),
+    ]);
+    expect(legacy.existsSync(), isFalse);
+    offline();
+    expect(File((await service.open(chapter)).localPath!).readAsBytesSync(),
+        newChapter);
+  });
+
+  test('deleting a chapter also deletes the PDF 2.0.8 saved before its EPUB',
+      () async {
+    final legacy = savedChapter();
+    final old = File('${downloadsDir().path}/doc_d3.pdf')
+      ..writeAsBytesSync(pdf);
+    await service.remove(chapter);
+    expect(legacy.existsSync(), isFalse);
+    expect(old.existsSync(), isFalse);
+    expect(await service.downloads(), isEmpty);
+  });
+
+  test('the stored file is asked for one byte, and for nothing it cannot say',
+      () async {
+    final downloads = DownloadService();
+    downloads.downloadDio.httpClientAdapter = _StoredFile({
+      'content-range': ['bytes 0-0/6518020'],
+      'content-length': ['1'],
+      'last-modified': ['Wed, 09 Dec 2026 12:30:00 GMT'],
+    }, status: 206);
+    final facts = await downloads.liveFileFacts('https://files.example/x.epub');
+    expect(facts?.bytes, 6518020);
+    expect(facts?.storedAt, DateTime.utc(2026, 12, 9, 12, 30));
+    final sent = downloads.downloadDio.httpClientAdapter as _StoredFile;
+    expect(sent.range, 'bytes=0-0');
+
+    // A server without Range says its size in full.
+    downloads.downloadDio.httpClientAdapter = _StoredFile({
+      'content-length': ['4096'],
+    });
+    expect(
+        (await downloads.liveFileFacts('https://files.example/x.pdf'))?.bytes,
+        4096);
+
+    // A link that expired, a size nobody knows, a date that is not one.
+    downloads.downloadDio.httpClientAdapter = _StoredFile({}, status: 403);
+    expect(await downloads.liveFileFacts('https://files.example/x'), isNull);
+    downloads.downloadDio.httpClientAdapter = _StoredFile({
+      'content-range': ['bytes 0-0/*'],
+      'last-modified': ['yesterday'],
+    }, status: 206);
+    expect(await downloads.liveFileFacts('https://files.example/x'), isNull);
   });
 
   test('a refusal still blocks a 2.0.8 PDF offline', () async {
@@ -300,6 +499,7 @@ void main() {
       'file_format': 'pdf',
       'file_revision': 'e' * 64,
     };
+    stored = (bytes: pdf.length, storedAt: null);
     file = {
       'url': 'https://files.example/book-two.pdf?signature=new',
       'file_format': 'pdf',
@@ -424,6 +624,24 @@ void main() {
     expect(readerSaveErrorMessage(const NoConnectionException()),
         contains('connection'));
   });
+}
+
+/// Answers every request with [headers] (an object in storage).
+class _StoredFile implements HttpClientAdapter {
+  _StoredFile(this.headers, {this.status = 200});
+  final Map<String, List<String>> headers;
+  final int status;
+  String? range;
+
+  @override
+  Future<ResponseBody> fetch(RequestOptions options,
+      Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    range = options.headers['Range'] as String?;
+    return ResponseBody.fromBytes([0], status, headers: headers);
+  }
+
+  @override
+  void close({bool force = false}) {}
 }
 
 /// Holds the file download until [release] completes.

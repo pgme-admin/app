@@ -43,6 +43,10 @@ typedef VideoAccessResult = ({
   DateTime? fileUpdatedAt,
 });
 
+/// A stored file's exact size and when it was stored (each null when it was
+/// not told).
+typedef LiveFileFacts = ({int? bytes, DateTime? storedAt});
+
 /// A time the server sent (`file_updated_at`), or null when absent or not a
 /// time.
 DateTime? serverFileTime(Object? value) =>
@@ -206,6 +210,48 @@ class DownloadService {
     // by ResumableDownload.idleTimeout.
     receiveTimeout: const Duration(seconds: 60),
   ));
+
+  /// What the file behind a signed [url] says about itself: its exact size
+  /// and when it was stored. Asks for one byte, so it costs nothing. Null
+  /// when it cannot be told (offline, an expired link, a slow network).
+  Future<LiveFileFacts?> liveFileFacts(String url,
+      {Duration timeout = const Duration(seconds: 6)}) async {
+    final cancel = CancelToken();
+    try {
+      return await _liveFileFacts(url, cancel).timeout(timeout);
+    } catch (error) {
+      debugPrint('DownloadService: could not read the live file - $error');
+      return null;
+    } finally {
+      // A server without Range sends the whole file: stop it.
+      if (!cancel.isCancelled) cancel.cancel();
+    }
+  }
+
+  Future<LiveFileFacts?> _liveFileFacts(String url, CancelToken cancel) async {
+    final response = await downloadDio.get<ResponseBody>(
+      url,
+      cancelToken: cancel,
+      options: Options(
+        responseType: ResponseType.stream,
+        headers: {'Range': 'bytes=0-0'},
+      ),
+    );
+    await response.data?.stream.listen((_) {}, onError: (_) {}).cancel();
+    final bytes = response.statusCode == HttpStatus.partialContent
+        ? int.tryParse(
+            (response.headers.value('content-range') ?? '').split('/').last)
+        : int.tryParse(response.headers.value('content-length') ?? '');
+    DateTime? storedAt;
+    try {
+      final value = response.headers.value('last-modified');
+      if (value != null) storedAt = HttpDate.parse(value);
+    } on HttpException {
+      storedAt = null;
+    }
+    if ((bytes == null || bytes <= 0) && storedAt == null) return null;
+    return (bytes: bytes != null && bytes > 0 ? bytes : null, storedAt: storedAt);
+  }
 
   /// Bytes already saved for an interrupted download of [fileName].
   Future<int> partialBytes(String fileName) async {
