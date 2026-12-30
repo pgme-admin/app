@@ -5,6 +5,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'package:pgme/core/constants/api_constants.dart';
 import 'package:pgme/core/models/gateway_models.dart';
 import 'package:pgme/core/utils/responsive_helper.dart';
+import 'package:pgme/core/utils/upi_links.dart';
 import 'package:pgme/core/widgets/app_dialog.dart';
 
 class GatewayWidget extends StatefulWidget {
@@ -115,7 +116,20 @@ class _GatewayWidgetState extends State<GatewayWidget> {
     }
 
     if (!url.startsWith('intent:')) {
-      await tryLaunch(Uri.parse(url));
+      final Uri target;
+      try {
+        target = Uri.parse(url);
+      } catch (e) {
+        debugPrint('Could not read $url: $e');
+        return;
+      }
+      if (await tryLaunch(target)) return;
+      // The UPI app the payment form picked did not open (not installed, or
+      // it does not answer that link): offer the same payment another way.
+      for (final other in upiLaunchFallbacks(url)) {
+        final Uri? next = Uri.tryParse(other);
+        if (next != null && await tryLaunch(next)) return;
+      }
       return;
     }
     final marker = url.indexOf('#Intent;');
@@ -130,11 +144,18 @@ class _GatewayWidgetState extends State<GatewayWidget> {
     if (scheme != null) {
       final rest = (marker >= 0 ? url.substring(0, marker) : url)
           .substring('intent:'.length);
-      if (await tryLaunch(Uri.parse('$scheme:$rest'))) return;
+      final target = Uri.tryParse('$scheme:$rest');
+      if (target != null && await tryLaunch(target)) return;
     }
     final fallback = params['S.browser_fallback_url'];
     if (fallback != null) {
-      await tryLaunch(Uri.parse(Uri.decodeComponent(fallback)));
+      Uri? target;
+      try {
+        target = Uri.tryParse(Uri.decodeComponent(fallback));
+      } catch (e) {
+        debugPrint('Could not read the fallback link: $e');
+      }
+      if (target != null) await tryLaunch(target);
     }
   }
 
