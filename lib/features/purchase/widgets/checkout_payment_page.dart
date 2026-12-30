@@ -39,7 +39,7 @@ Future<GatewayResponse?> openPaymentPage(
   );
 }
 
-class CheckoutPaymentPage extends StatelessWidget {
+class CheckoutPaymentPage extends StatefulWidget {
   final GatewaySession session;
   final CheckoutSummary? summary;
   final ValueChanged<GatewayResponse> onPaymentComplete;
@@ -52,15 +52,35 @@ class CheckoutPaymentPage extends StatelessWidget {
   });
 
   @override
+  State<CheckoutPaymentPage> createState() => _CheckoutPaymentPageState();
+}
+
+class _CheckoutPaymentPageState extends State<CheckoutPaymentPage> {
+  /// One payment page for as long as this screen is open.
+  ///
+  /// 30 Dec 2026: the payment page sat at a different place in the tree with
+  /// the keyboard up than with it down, so Flutter built a new web view each
+  /// time the keyboard opened (Zoho's mobile number, a UPI id, a card number).
+  /// That reloaded the checkout and dropped the student back on the order
+  /// summary, so no payment that needed typing could go through. The page now
+  /// keeps one place in the tree, and this key keeps the same web view even
+  /// if the layout around it changes again.
+  final GlobalKey _gatewayKey = GlobalKey(debugLabel: 'checkout-gateway');
+
+  @override
   Widget build(BuildContext context) {
+    final session = widget.session;
+    final summary = widget.summary;
     final gateway = GatewayWidget(
+      key: _gatewayKey,
       paymentSession: session,
-      onPaymentComplete: onPaymentComplete,
+      onPaymentComplete: widget.onPaymentComplete,
     );
     if (summary == null && session.testerPrice == null) return gateway;
 
     // The bar steps aside while the keyboard is up (UPI id, card number), so
-    // the payment form keeps all the room it had before.
+    // the payment form keeps all the room it had before. Only the bar comes
+    // and goes: the payment page itself never moves.
     final keyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
     final isDark = context.watch<ThemeProvider>().isDarkMode;
     return Material(
@@ -68,13 +88,11 @@ class CheckoutPaymentPage extends StatelessWidget {
       child: Column(
         children: [
           Expanded(
-            child: keyboardOpen
-                ? gateway
-                : MediaQuery.removePadding(
-                    context: context,
-                    removeBottom: true,
-                    child: gateway,
-                  ),
+            child: MediaQuery.removePadding(
+              context: context,
+              removeBottom: !keyboardOpen,
+              child: gateway,
+            ),
           ),
           if (!keyboardOpen)
             CheckoutSummaryBar(session: session, summary: summary, isDark: isDark),

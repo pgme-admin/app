@@ -256,7 +256,9 @@ void main() {
       });
 
       test('its purchase flow drives the guard in the right order', () {
-        final source = File(_files[name]!).readAsStringSync();
+        // Line endings as on any checkout (the repo's 18 Dec clean-up
+        // saved some screens with Windows line endings).
+        final source = File(_files[name]!).readAsStringSync().replaceAll('\r\n', '\n');
         expect(source, contains('PaymentBackGuard('));
         expect(source, contains("startingText: PaymentBackGuard.startingMessageFor('$place')"));
         expect(RegExp(r'PopScope\(\s*canPop: !_(isProcessing|isLoading|isPurchasing)')
